@@ -36,7 +36,7 @@
             --set-default BAZEL_SH "${pkgs.bash}/bin/bash"
         '';
       }) { };
-      quiche = pkgs.buildBazelPackage {
+      quicheArgs = {
         pname = "quiche";
         version = "0";
         src = ./.;
@@ -69,6 +69,32 @@
           '';
         };
       };
+      quiche = pkgs.buildBazelPackage quicheArgs;
+      icuStatic = (pkgs.callPackage (pkgs.path + "/pkgs/development/libraries/icu/make-icu.nix") { } {
+        inherit (pkgs.icu) version;
+        hash = pkgs.icu.src.outputHash;
+        withStatic = true;
+      }).static;
+      quicheStatic = pkgs.buildBazelPackage (quicheArgs // {
+        buildAttrs = quicheArgs.buildAttrs // {
+          name = "quiche-static-${quicheArgs.version}";
+          bazelBuildFlags = [
+            "--linkopt=-static"
+            "--linkopt=-L${pkgs.stdenv.cc.libc.static}/lib"
+            "--linkopt=-L${icuStatic}/lib"
+            "--linkopt=-licudata"
+          ];
+          postInstall = ''
+            for executable in "$out/bin/quic_client" "$server/bin/quic_server"; do
+              elf=$(readelf --program-headers --dynamic "$executable")
+              if grep -Eq '^[[:space:]]*INTERP[[:space:]]|\(NEEDED\)' <<< "$elf"; then
+                echo "$executable is dynamically linked" >&2
+                exit 1
+              fi
+            done
+          '';
+        };
+      });
     in {
       devShells.${system}.default = let
         icuLib = "${pkgs.lib.getLib pkgs.icu}/lib";
@@ -85,6 +111,8 @@
       packages.${system} = {
         quic_client = quiche.out;
         quic_server = quiche.server;
+        quic_client_static = quicheStatic.out;
+        quic_server_static = quicheStatic.server;
         default = pkgs.symlinkJoin {
           name = "quiche";
           paths = [ quiche.out quiche.server ];
