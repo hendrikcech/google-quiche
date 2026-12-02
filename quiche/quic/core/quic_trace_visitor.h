@@ -7,6 +7,9 @@
 
 #include <cstdint>
 
+#include "quic_trace/quic_trace.pb.h"
+#include "quiche/common/platform/api/quiche_export.h"
+#include "quiche/quic/core/congestion_control/bandwidth_sampler.h"
 #include "quiche/quic/core/frames/quic_ack_frame.h"
 #include "quiche/quic/core/frames/quic_frame.h"
 #include "quiche/quic/core/frames/quic_window_update_frame.h"
@@ -16,17 +19,18 @@
 #include "quiche/quic/core/quic_time.h"
 #include "quiche/quic/core/quic_types.h"
 #include "quiche/quic/core/quic_versions.h"
-#include "quic_trace/quic_trace.pb.h"
-#include "quiche/common/platform/api/quiche_export.h"
 
 namespace quic {
+
+enum class QuicTraceLevel { kBasic, kBbr, kSamples };
 
 // Records a QUIC trace protocol buffer for a QuicConnection.  It's the
 // responsibility of the user of this visitor to process or store the resulting
 // trace, which can be accessed via trace().
 class QUICHE_NO_EXPORT QuicTraceVisitor : public QuicConnectionDebugVisitor {
  public:
-  explicit QuicTraceVisitor(const QuicConnection* connection);
+  explicit QuicTraceVisitor(const QuicConnection* connection,
+                            QuicTraceLevel level = QuicTraceLevel::kBasic);
 
   void OnPacketSent(QuicPacketNumber packet_number,
                     QuicPacketLength packet_length, bool has_crypto_handshake,
@@ -59,6 +63,13 @@ class QUICHE_NO_EXPORT QuicTraceVisitor : public QuicConnectionDebugVisitor {
                                  QuicByteCount old_cwnd,
                                  QuicByteCount new_cwnd) override;
 
+  void OnSendAlgorithmChanged(CongestionControlType type) override;
+  BbrSamplerDiagnostics* GetBbrSamplerDiagnostics() override;
+  void OnBbrCongestionEvent(
+      const CongestionEvent& event, const AckedPacketVector& acked,
+      const LostPacketVector& lost,
+      const BbrCongestionEventDiagnostics& diagnostics) override;
+
   // Returns a mutable pointer to the trace.  The trace is owned by the
   // visitor, but can be moved using Swap() method after the connection is
   // finished.
@@ -84,6 +95,11 @@ class QUICHE_NO_EXPORT QuicTraceVisitor : public QuicConnectionDebugVisitor {
   quic_trace::Trace trace_;
   const QuicConnection* connection_;
   const QuicTime start_time_;
+  const QuicTraceLevel level_;
+  BbrSamplerDiagnostics sampler_diagnostics_;
+  uint64_t event_id_ = 0;
+  // An ACK's congestion event is processed just before OnIncomingAck.
+  quic_trace::Event* pending_ack_event_ = nullptr;
 };
 
 }  // namespace quic

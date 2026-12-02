@@ -4,9 +4,13 @@
 
 #include "quiche/quic/core/quic_trace_visitor.h"
 
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "absl/strings/str_cat.h"
+#include "quiche/common/platform/api/quiche_logging.h"
 #include "quiche/quic/core/quic_bandwidth.h"
 #include "quiche/quic/core/quic_connection_id.h"
 #include "quiche/quic/core/quic_constants.h"
@@ -15,12 +19,13 @@
 #include "quiche/quic/core/quic_time.h"
 #include "quiche/quic/core/quic_types.h"
 #include "quiche/quic/platform/api/quic_test.h"
+#include "quiche/quic/test_tools/quic_connection_peer.h"
+#include "quiche/quic/test_tools/quic_sent_packet_manager_peer.h"
 #include "quiche/quic/test_tools/quic_test_utils.h"
 #include "quiche/quic/test_tools/simulator/link.h"
 #include "quiche/quic/test_tools/simulator/quic_endpoint.h"
 #include "quiche/quic/test_tools/simulator/simulator.h"
 #include "quiche/quic/test_tools/simulator/switch.h"
-#include "quiche/common/platform/api/quiche_logging.h"
 
 namespace quic::test {
 namespace {
@@ -194,6 +199,144 @@ TEST_F(QuicTraceVisitorTest, EncryptionLevels) {
         break;
     }
   }
+}
+
+quic_trace::Trace RunBbrTrace(CongestionControlType type,
+                              QuicTraceLevel level) {
+  SimpleRandom random;
+  simulator::Simulator simulator(&random);
+  const QuicConnectionId id = TestConnectionId();
+  simulator::QuicEndpoint client(&simulator, "Client", "Server",
+                                 Perspective::IS_CLIENT, id);
+  simulator::QuicEndpoint server(&simulator, "Server", "Client",
+                                 Perspective::IS_SERVER, id);
+  simulator::SymmetricLink link(&client, &server, kBandwidth, kDelay);
+  QuicConnectionPeer::GetSentPacketManager(client.connection())
+      ->SetSendAlgorithm(type);
+  QuicTraceVisitor visitor(client.connection(), level);
+  client.connection()->set_debug_visitor(&visitor);
+  client.AddBytesToTransfer(kTransferSize);
+  EXPECT_TRUE(simulator.RunUntilOrTimeout(
+      [&] { return server.bytes_received() == kTransferSize; },
+      3 * kBandwidth.TransferTime(kTransferSize)));
+  simulator.RunFor(QuicTime::Delta::FromMilliseconds(500));
+
+  // Exercise an application-limited sample below the bulk bandwidth estimate.
+  client.AddBytesToTransfer(1);
+  simulator.RunFor(QuicTime::Delta::FromMilliseconds(500));
+  EXPECT_EQ(server.bytes_received(), kTransferSize + 1);
+  client.connection()->set_debug_visitor(nullptr);
+  quic_trace::Trace trace;
+  trace.Swap(visitor.trace());
+  return trace;
+}
+
+TEST(QuicTraceBbrTest, SamplesDoNotChangeCongestionControl) {
+  for (auto type : {kBBR, kBBRv2, kBBRv3}) {
+    SCOPED_TRACE(CongestionControlTypeToString(type));
+    const auto basic = RunBbrTrace(type, QuicTraceLevel::kBasic);
+    auto detailed = RunBbrTrace(type, QuicTraceLevel::kSamples);
+    ASSERT_EQ(basic.events_size(), detailed.events_size());
+    uint64_t event_id = 0;
+    bool saw_multiple_samples = false;
+    bool rejected_app_limited_sample = false;
+    for (auto& event : *detailed.mutable_events()) {
+      if (event.event_type() != quic_trace::PACKET_RECEIVED ||
+          !event.transport_state().has_congestion_control_state()) {
+        continue;
+      }
+      const auto& json = event.transport_state().congestion_control_state();
+      EXPECT_THAT(json, testing::HasSubstr(
+                            absl::StrCat("\"event_id\":", ++event_id, ",")));
+      EXPECT_THAT(json, testing::HasSubstr("\"trigger\":\"ack\""));
+      ASSERT_EQ(event.frames_size(), 1);
+      EXPECT_EQ(event.frames(0).frame_type(), quic_trace::ACK);
+      const auto first = json.find("\"pn\":");
+      if (first != std::string::npos) {
+        saw_multiple_samples |=
+            json.find("\"pn\":", first + 1) != std::string::npos;
+      }
+      rejected_app_limited_sample |=
+          json.find("\"max_sample_app_limited\":true") != std::string::npos &&
+          json.find("\"bandwidth_filter_admitted\":false") != std::string::npos;
+      event.mutable_transport_state()->clear_congestion_control_state();
+    }
+    EXPECT_GT(event_id, 0u);
+    EXPECT_TRUE(saw_multiple_samples);
+    EXPECT_TRUE(rejected_app_limited_sample);
+    EXPECT_EQ(basic.SerializeAsString(), detailed.SerializeAsString());
+  }
+}
+
+TEST(QuicTraceBbrTest, TimerLossGetsItsOwnPostUpdateState) {
+  using testing::_;
+  using testing::Return;
+
+  testing::NiceMock<MockLossAlgorithm> loss;
+  ON_CALL(loss, GetLossTimeout()).WillByDefault(Return(QuicTime::Zero()));
+  simulator::Simulator simulator;
+  const QuicConnectionId id = TestConnectionId();
+  simulator::QuicEndpoint client(&simulator, "Client", "Server",
+                                 Perspective::IS_CLIENT, id);
+  simulator::QuicEndpoint server(&simulator, "Server", "Client",
+                                 Perspective::IS_SERVER, id);
+  simulator::SymmetricLink link(&client, &server, kBandwidth, kDelay);
+  auto* manager = QuicConnectionPeer::GetSentPacketManager(client.connection());
+  manager->SetSendAlgorithm(kBBR);
+  QuicSentPacketManagerPeer::SetLossAlgorithm(manager, &loss);
+  QuicTraceVisitor visitor(client.connection(), QuicTraceLevel::kSamples);
+  client.connection()->set_debug_visitor(&visitor);
+
+  // Acknowledge one short flight via the sent-packet manager so the test
+  // controls the ACK packet number independently of any received header.
+  client.AddBytesToTransfer(10);
+  simulator.RunFor(QuicTime::Delta::FromMilliseconds(1));
+  const auto now = simulator.GetClock()->Now();
+  manager->OnAckFrameStart(QuicPacketNumber(1), QuicTime::Delta::Zero(), now);
+  manager->OnAckRange(QuicPacketNumber(1), QuicPacketNumber(2));
+  ASSERT_EQ(manager->OnAckFrameEnd(now, QuicPacketNumber(77),
+                                   ENCRYPTION_FORWARD_SECURE, std::nullopt),
+            PACKETS_NEWLY_ACKED);
+  const auto& ack = visitor.trace()->events(visitor.trace()->events_size() - 1);
+  EXPECT_EQ(ack.packet_number(), 77u);
+  EXPECT_THAT(ack.transport_state().congestion_control_state(),
+              testing::HasSubstr("\"pn\":1"));
+
+  manager->OnAckFrameStart(QuicPacketNumber(1), QuicTime::Delta::Zero(), now);
+  manager->OnAckRange(QuicPacketNumber(1), QuicPacketNumber(2));
+  EXPECT_EQ(manager->OnAckFrameEnd(now, QuicPacketNumber(78),
+                                   ENCRYPTION_FORWARD_SECURE, std::nullopt),
+            NO_PACKETS_NEWLY_ACKED);
+  const auto& duplicate =
+      visitor.trace()->events(visitor.trace()->events_size() - 1);
+  EXPECT_EQ(duplicate.packet_number(), 78u);
+  EXPECT_FALSE(duplicate.transport_state().has_congestion_control_state());
+
+  client.AddBytesToTransfer(10);
+  simulator.RunFor(QuicTime::Delta::FromMilliseconds(1));
+  const QuicByteCount lost_bytes = manager->GetBytesInFlight();
+  ASSERT_GT(lost_bytes, 0u);
+  ON_CALL(loss, GetLossTimeout()).WillByDefault(Return(now));
+  EXPECT_CALL(loss, DetectLosses(_, _, _, _, _, _))
+      .WillOnce(testing::WithArg<5>([lost_bytes](LostPacketVector* lost) {
+        lost->emplace_back(QuicPacketNumber(2), lost_bytes);
+        return LossDetectionInterface::DetectionStats();
+      }));
+  EXPECT_EQ(manager->OnRetransmissionTimeout(),
+            QuicSentPacketManager::LOSS_MODE);
+  const auto& timer =
+      visitor.trace()->events(visitor.trace()->events_size() - 1);
+  EXPECT_EQ(timer.event_type(), quic_trace::UNKNOWN_EVENT);
+  EXPECT_FALSE(timer.has_packet_number());
+  EXPECT_EQ(timer.transport_state().in_flight_bytes(), 0u);
+  EXPECT_EQ(timer.transport_state().cwnd_bytes(),
+            manager->GetCongestionWindowInBytes());
+  const auto& json = timer.transport_state().congestion_control_state();
+  EXPECT_THAT(json, testing::HasSubstr("\"event_id\":2"));
+  EXPECT_THAT(json, testing::HasSubstr("\"trigger\":\"loss_timer\""));
+  EXPECT_THAT(json, testing::HasSubstr("\"lost_packets\":1"));
+  EXPECT_THAT(json, testing::HasSubstr("\"samples\":[]"));
+  client.connection()->set_debug_visitor(nullptr);
 }
 
 }  // namespace
