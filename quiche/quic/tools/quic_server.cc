@@ -11,6 +11,8 @@
 #include <utility>
 
 #include "absl/status/statusor.h"
+#include "quiche/common/platform/api/quiche_logging.h"
+#include "quiche/common/simple_buffer_allocator.h"
 #include "quiche/quic/core/crypto/crypto_handshake_message.h"
 #include "quiche/quic/core/crypto/proof_source.h"
 #include "quiche/quic/core/crypto/quic_crypto_server_config.h"
@@ -36,8 +38,6 @@
 #include "quiche/quic/tools/quic_simple_crypto_server_stream_helper.h"
 #include "quiche/quic/tools/quic_simple_dispatcher.h"
 #include "quiche/quic/tools/quic_simple_server_backend.h"
-#include "quiche/common/platform/api/quiche_logging.h"
-#include "quiche/common/simple_buffer_allocator.h"
 
 namespace quic {
 
@@ -153,7 +153,8 @@ QuicDispatcher* QuicServer::CreateQuicDispatcher() {
       std::unique_ptr<QuicCryptoServerStreamBase::Helper>(
           new QuicSimpleCryptoServerStreamHelper()),
       event_loop_->CreateAlarmFactory(), quic_simple_server_backend_,
-      expected_server_connection_id_length_, connection_id_generator_);
+      expected_server_connection_id_length_, connection_id_generator_,
+      congestion_control_type_, trace_output_dir_, trace_level_);
 }
 
 std::unique_ptr<QuicEventLoop> QuicServer::CreateEventLoop() {

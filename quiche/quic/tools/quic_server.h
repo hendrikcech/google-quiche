@@ -14,6 +14,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
+#include <utility>
 
 #include "absl/strings/string_view.h"
 #include "quiche/quic/core/connection_id_generator.h"
@@ -25,6 +28,7 @@
 #include "quiche/quic/core/io/socket.h"
 #include "quiche/quic/core/quic_config.h"
 #include "quiche/quic/core/quic_packet_writer.h"
+#include "quiche/quic/core/quic_trace_visitor.h"
 #include "quiche/quic/core/quic_types.h"
 #include "quiche/quic/core/quic_udp_socket.h"
 #include "quiche/quic/core/quic_version_manager.h"
@@ -96,6 +100,16 @@ class QuicServer : public QuicSpdyServerBase {
     io_->set_max_sessions_to_create_per_socket_event(value);
   }
 
+  void set_congestion_control_type(
+      std::optional<CongestionControlType> congestion_control_type) {
+    congestion_control_type_ = congestion_control_type;
+  }
+
+  void set_trace_output(std::string output_dir, QuicTraceLevel level) {
+    trace_output_dir_ = std::move(output_dir);
+    trace_level_ = level;
+  }
+
  protected:
   virtual QuicPacketWriter* CreateWriter(int fd);
 
@@ -145,6 +159,9 @@ class QuicServer : public QuicSpdyServerBase {
   // config_ contains non-crypto parameters that are negotiated in the crypto
   // handshake.
   QuicConfig config_;
+  std::optional<CongestionControlType> congestion_control_type_;
+  std::string trace_output_dir_;
+  QuicTraceLevel trace_level_ = QuicTraceLevel::kBasic;
   // crypto_config_ contains crypto parameters for the handshake.
   QuicCryptoServerConfig crypto_config_;
   // crypto_config_options_ contains crypto parameters for the handshake.

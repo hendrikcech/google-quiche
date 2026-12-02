@@ -11,13 +11,23 @@
 
 namespace quic {
 
+QuicServerFactory::QuicServerFactory(
+    std::optional<CongestionControlType> congestion_control_type,
+    std::string trace_dir, QuicTraceLevel trace_level)
+    : congestion_control_type_(congestion_control_type),
+      trace_dir_(std::move(trace_dir)),
+      trace_level_(trace_level) {}
+
 std::unique_ptr<quic::QuicSpdyServerBase> QuicServerFactory::CreateServer(
     quic::QuicSimpleServerBackend* backend,
     std::unique_ptr<quic::ProofSource> proof_source,
     const quic::ParsedQuicVersionVector& supported_versions) {
-  return std::make_unique<quic::QuicServer>(std::move(proof_source),
-                                            /*proof_verifier=*/nullptr, backend,
-                                            supported_versions);
+  auto server = std::make_unique<quic::QuicServer>(std::move(proof_source),
+                                                   /*proof_verifier=*/nullptr,
+                                                   backend, supported_versions);
+  server->set_congestion_control_type(congestion_control_type_);
+  server->set_trace_output(trace_dir_, trace_level_);
+  return server;
 }
 
 }  // namespace quic

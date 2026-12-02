@@ -310,6 +310,7 @@ cc_library(
     ],
     deps = [
         ":io_tool_support",
+        ":quiche_core",
         ":quic_toy_server",
     ],
 )

@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "quiche/common/http/http_header_block.h"
 #include "quiche/quic/core/http/quic_server_session_base.h"
 #include "quiche/quic/core/http/quic_spdy_session.h"
 #include "quiche/quic/core/quic_crypto_server_stream_base.h"
@@ -23,7 +24,7 @@
 #include "quiche/quic/tools/quic_backend_response.h"
 #include "quiche/quic/tools/quic_simple_server_backend.h"
 #include "quiche/quic/tools/quic_simple_server_stream.h"
-#include "quiche/common/http/http_header_block.h"
+#include "quiche/quic/tools/quic_trace_file_writer.h"
 
 namespace quic {
 
@@ -34,14 +35,15 @@ class QuicSimpleServerSessionPeer;
 class QuicSimpleServerSession : public QuicServerSessionBase {
  public:
   // Takes ownership of |connection|.
-  QuicSimpleServerSession(const QuicConfig& config,
-                          const ParsedQuicVersionVector& supported_versions,
-                          QuicConnection* connection,
-                          QuicSession::Visitor* visitor,
-                          QuicCryptoServerStreamBase::Helper* helper,
-                          const QuicCryptoServerConfig* crypto_config,
-                          QuicCompressedCertsCache* compressed_certs_cache,
-                          QuicSimpleServerBackend* quic_simple_server_backend);
+  QuicSimpleServerSession(
+      const QuicConfig& config,
+      const ParsedQuicVersionVector& supported_versions,
+      QuicConnection* connection, QuicSession::Visitor* visitor,
+      QuicCryptoServerStreamBase::Helper* helper,
+      const QuicCryptoServerConfig* crypto_config,
+      QuicCompressedCertsCache* compressed_certs_cache,
+      QuicSimpleServerBackend* quic_simple_server_backend,
+      std::unique_ptr<QuicTraceFileWriter> trace_writer = nullptr);
   QuicSimpleServerSession(const QuicSimpleServerSession&) = delete;
   QuicSimpleServerSession& operator=(const QuicSimpleServerSession&) = delete;
 
@@ -85,6 +87,7 @@ class QuicSimpleServerSession : public QuicServerSessionBase {
   friend class test::QuicSimpleServerSessionPeer;
 
   QuicSimpleServerBackend* quic_simple_server_backend_;  // Not owned.
+  std::unique_ptr<QuicTraceFileWriter> trace_writer_;
 };
 
 }  // namespace quic

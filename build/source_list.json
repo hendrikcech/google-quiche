@@ -763,6 +763,7 @@
     "quiche/quic/tools/quic_spdy_client_base.h",
     "quiche/quic/tools/quic_spdy_server_base.h",
     "quiche/quic/tools/quic_tcp_like_trace_converter.h",
+    "quiche/quic/tools/quic_trace_file_writer.h",
     "quiche/quic/tools/quic_url.h",
     "quiche/quic/tools/simple_ticket_crypter.h",
     "quiche/quic/tools/web_transport_only_backend.h",
@@ -787,6 +788,7 @@
     "quiche/quic/tools/quic_simple_server_stream.cc",
     "quiche/quic/tools/quic_spdy_client_base.cc",
     "quiche/quic/tools/quic_tcp_like_trace_converter.cc",
+    "quiche/quic/tools/quic_trace_file_writer.cc",
     "quiche/quic/tools/quic_url.cc",
     "quiche/quic/tools/simple_ticket_crypter.cc",
     "quiche/quic/tools/web_transport_only_backend.cc"

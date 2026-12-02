@@ -26,18 +26,25 @@ QuicSimpleServerSession::QuicSimpleServerSession(
     QuicCryptoServerStreamBase::Helper* helper,
     const QuicCryptoServerConfig* crypto_config,
     QuicCompressedCertsCache* compressed_certs_cache,
-    QuicSimpleServerBackend* quic_simple_server_backend)
+    QuicSimpleServerBackend* quic_simple_server_backend,
+    std::unique_ptr<QuicTraceFileWriter> trace_writer)
     : QuicServerSessionBase(config, supported_versions, connection, visitor,
                             helper, crypto_config, compressed_certs_cache,
                             quic_simple_server_backend->SupportsWebTransport()
                                 ? QuicPriorityType::kWebTransport
                                 : QuicPriorityType::kHttp),
-      quic_simple_server_backend_(quic_simple_server_backend) {
+      quic_simple_server_backend_(quic_simple_server_backend),
+      trace_writer_(std::move(trace_writer)) {
   QUICHE_DCHECK(quic_simple_server_backend_);
   set_max_streams_accepted_per_loop(5u);
 }
 
-QuicSimpleServerSession::~QuicSimpleServerSession() { DeleteConnection(); }
+QuicSimpleServerSession::~QuicSimpleServerSession() {
+  if (trace_writer_ != nullptr) {
+    trace_writer_->Flush();
+  }
+  DeleteConnection();
+}
 
 std::unique_ptr<QuicCryptoServerStreamBase>
 QuicSimpleServerSession::CreateQuicCryptoServerStream(

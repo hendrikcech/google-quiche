@@ -63,6 +63,9 @@ Usage: `quic_client <URL>`
 *   quic_server: listens forever on --port (default 6121) until halted via
     ctrl-c.
 
+See [Recording QUIC and BBR traces](quiche/quic/tools/quic_trace.md) for
+generated bulk transfers, trace flags, and telemetry.
+
 *   masque_client: tunnels to a URL via an identified proxy (See RFC 9298).
 
 Usage: `masque_client [options] <proxy-url> <urls>`

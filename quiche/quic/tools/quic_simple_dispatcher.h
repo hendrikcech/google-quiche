@@ -5,10 +5,14 @@
 #ifndef QUICHE_QUIC_TOOLS_QUIC_SIMPLE_DISPATCHER_H_
 #define QUICHE_QUIC_TOOLS_QUIC_SIMPLE_DISPATCHER_H_
 
+#include <optional>
+#include <string>
+
 #include "absl/strings/string_view.h"
 #include "quiche/quic/core/connection_id_generator.h"
 #include "quiche/quic/core/http/quic_server_session_base.h"
 #include "quiche/quic/core/quic_dispatcher.h"
+#include "quiche/quic/core/quic_trace_visitor.h"
 #include "quiche/quic/core/quic_types.h"
 #include "quiche/quic/core/quic_versions.h"
 #include "quiche/quic/tools/quic_simple_server_backend.h"
@@ -25,7 +29,11 @@ class QuicSimpleDispatcher : public QuicDispatcher {
       std::unique_ptr<QuicAlarmFactory> alarm_factory,
       QuicSimpleServerBackend* quic_simple_server_backend,
       uint8_t expected_server_connection_id_length,
-      ConnectionIdGeneratorInterface& generator);
+      ConnectionIdGeneratorInterface& generator,
+      std::optional<CongestionControlType> congestion_control_type =
+          std::nullopt,
+      std::string trace_output_dir = {},
+      QuicTraceLevel trace_level = QuicTraceLevel::kBasic);
 
   ~QuicSimpleDispatcher() override;
 
@@ -59,6 +67,9 @@ class QuicSimpleDispatcher : public QuicDispatcher {
   std::map<QuicRstStreamErrorCode, int> rst_error_map_;
 
   std::optional<QuicConfig> last_negotiated_config_;
+  std::optional<CongestionControlType> congestion_control_type_;
+  const std::string trace_output_dir_;
+  const QuicTraceLevel trace_level_;
 };
 
 }  // namespace quic
