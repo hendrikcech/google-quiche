@@ -91,6 +91,13 @@ class QUICHE_EXPORT BbrSender : public SendAlgorithmInterface {
     QuicPacketNumber end_of_app_limited_phase;
 
     bool exit_startup_on_loss_even_if_app_limited;
+
+    float pacing_gain;
+    float cwnd_gain;
+    QuicByteCount bdp;
+    QuicByteCount max_ack_height;
+    bool ack_aggregation_during_startup;
+    bool expire_ack_aggregation_in_startup;
   };
 
   BbrSender(QuicTime now, const RttStats* rtt_stats,
@@ -180,6 +187,12 @@ class QUICHE_EXPORT BbrSender : public SendAlgorithmInterface {
 
   DebugState ExportDebugState() const;
 
+  bool SetBbrCongestionEventDiagnostics(
+      BbrCongestionEventDiagnostics* diagnostics) override {
+    event_diagnostics_ = diagnostics;
+    return true;
+  }
+
  private:
   // For switching send algorithm mid connection.
   friend class Bbr2Sender;
@@ -258,6 +271,7 @@ class QUICHE_EXPORT BbrSender : public SendAlgorithmInterface {
   // Bandwidth sampler provides BBR with the bandwidth measurements at
   // individual points.
   BandwidthSampler sampler_;
+  BbrCongestionEventDiagnostics* event_diagnostics_ = nullptr;
 
   // The number of the round trips that have occurred during the connection.
   QuicRoundTripCount round_trip_count_;

@@ -122,8 +122,8 @@ void Bbr2NetworkModel::OnPacketSent(QuicTime sent_time,
 
 void Bbr2NetworkModel::OnCongestionEventStart(
     QuicTime event_time, const AckedPacketVector& acked_packets,
-    const LostPacketVector& lost_packets,
-    Bbr2CongestionEvent* congestion_event) {
+    const LostPacketVector& lost_packets, Bbr2CongestionEvent* congestion_event,
+    BbrCongestionEventDiagnostics* diagnostics) {
   const QuicByteCount prior_bytes_acked = total_bytes_acked();
   const QuicByteCount prior_bytes_lost = total_bytes_lost();
 
@@ -134,9 +134,20 @@ void Bbr2NetworkModel::OnCongestionEventStart(
                                   acked_packets.rbegin()->packet_number);
 
   BandwidthSamplerInterface::CongestionEventSample sample =
-      bandwidth_sampler_.OnCongestionEvent(event_time, acked_packets,
-                                           lost_packets, MaxBandwidth(),
-                                           bandwidth_lo(), RoundTripCount());
+      bandwidth_sampler_.OnCongestionEvent(
+          event_time, acked_packets, lost_packets, MaxBandwidth(),
+          bandwidth_lo(), RoundTripCount(),
+          diagnostics == nullptr ? nullptr : diagnostics->sampler);
+  if (diagnostics != nullptr) {
+    diagnostics->sample_max_bandwidth = sample.sample_max_bandwidth;
+    if (!sample.sample_max_bandwidth.IsZero()) {
+      diagnostics->max_sample_is_app_limited = sample.sample_is_app_limited;
+    }
+    if (sample.last_packet_send_state.is_valid) {
+      diagnostics->last_packet_is_app_limited =
+          sample.last_packet_send_state.is_app_limited;
+    }
+  }
 
   if (sample.extra_acked == 0) {
     cwnd_limited_before_aggregation_epoch_ =
@@ -159,6 +170,9 @@ void Bbr2NetworkModel::OnCongestionEventStart(
     if (!sample.sample_is_app_limited ||
         sample.sample_max_bandwidth > MaxBandwidth()) {
       max_bandwidth_filter_.Update(congestion_event->sample_max_bandwidth);
+      if (diagnostics != nullptr) {
+        diagnostics->bandwidth_filter_admitted = true;
+      }
     }
   }
 

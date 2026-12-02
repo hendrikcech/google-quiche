@@ -118,6 +118,12 @@ class QUICHE_EXPORT Bbr2Sender final : public SendAlgorithmInterface {
 
   Bbr2DebugState ExportDebugState() const;
 
+  bool SetBbrCongestionEventDiagnostics(
+      BbrCongestionEventDiagnostics* diagnostics) override {
+    event_diagnostics_ = diagnostics;
+    return true;
+  }
+
   const Bbr2NetworkModel& GetNetworkModel() const { return model_; }
 
  private:
@@ -165,6 +171,7 @@ class QUICHE_EXPORT Bbr2Sender final : public SendAlgorithmInterface {
       kMaxInitialCongestionWindow * kDefaultTCPMSS;
 
   Bbr2NetworkModel model_;
+  BbrCongestionEventDiagnostics* event_diagnostics_ = nullptr;
 
   const QuicByteCount initial_cwnd_;
 

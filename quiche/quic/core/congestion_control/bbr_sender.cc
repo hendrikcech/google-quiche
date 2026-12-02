@@ -80,7 +80,15 @@ BbrSender::DebugState::DebugState(const BbrSender& sender)
       last_sample_is_app_limited(sender.last_sample_is_app_limited_),
       end_of_app_limited_phase(sender.sampler_.end_of_app_limited_phase()),
       exit_startup_on_loss_even_if_app_limited(
-          sender.exit_startup_on_loss_even_if_app_limited_) {}
+          sender.exit_startup_on_loss_even_if_app_limited_),
+      pacing_gain(sender.pacing_gain_),
+      cwnd_gain(sender.congestion_window_gain_),
+      bdp(sender.GetMinRtt() * sender.BandwidthEstimate()),
+      max_ack_height(sender.sampler_.max_ack_height()),
+      ack_aggregation_during_startup(
+          sender.enable_ack_aggregation_during_startup_),
+      expire_ack_aggregation_in_startup(
+          sender.expire_ack_aggregation_in_startup_) {}
 
 BbrSender::DebugState::DebugState(const DebugState& state) = default;
 
@@ -381,9 +389,22 @@ void BbrSender::OnCongestionEvent(bool /*rtt_updated*/,
   }
 
   BandwidthSamplerInterface::CongestionEventSample sample =
-      sampler_.OnCongestionEvent(event_time, acked_packets, lost_packets,
-                                 max_bandwidth_.GetBest(),
-                                 QuicBandwidth::Infinite(), round_trip_count_);
+      sampler_.OnCongestionEvent(
+          event_time, acked_packets, lost_packets, max_bandwidth_.GetBest(),
+          QuicBandwidth::Infinite(), round_trip_count_,
+          event_diagnostics_ == nullptr ? nullptr
+                                        : event_diagnostics_->sampler);
+  if (event_diagnostics_ != nullptr) {
+    event_diagnostics_->sample_max_bandwidth = sample.sample_max_bandwidth;
+    if (!sample.sample_max_bandwidth.IsZero()) {
+      event_diagnostics_->max_sample_is_app_limited =
+          sample.sample_is_app_limited;
+    }
+    if (sample.last_packet_send_state.is_valid) {
+      event_diagnostics_->last_packet_is_app_limited =
+          sample.last_packet_send_state.is_app_limited;
+    }
+  }
   if (sample.last_packet_send_state.is_valid) {
     last_sample_is_app_limited_ = sample.last_packet_send_state.is_app_limited;
     has_non_app_limited_sample_ |= !last_sample_is_app_limited_;
@@ -403,6 +424,9 @@ void BbrSender::OnCongestionEvent(bool /*rtt_updated*/,
     if (!sample.sample_is_app_limited ||
         sample.sample_max_bandwidth > max_bandwidth_.GetBest()) {
       max_bandwidth_.Update(sample.sample_max_bandwidth, round_trip_count_);
+      if (event_diagnostics_ != nullptr) {
+        event_diagnostics_->bandwidth_filter_admitted = true;
+      }
     }
   }
 
@@ -608,6 +632,9 @@ void BbrSender::CheckIfFullBandwidthReached(
     if (expire_ack_aggregation_in_startup_) {
       // Expire old excess delivery measurements now that bandwidth increased.
       sampler_.ResetMaxAckHeightTracker(0, round_trip_count_);
+      if (event_diagnostics_ != nullptr) {
+        event_diagnostics_->ack_height_filter_reset_after_update = true;
+      }
     }
     return;
   }
@@ -805,6 +832,7 @@ void BbrSender::CalculateCongestionWindow(QuicByteCount bytes_acked,
 
   QuicByteCount target_window =
       GetTargetCongestionWindow(congestion_window_gain_);
+  const QuicByteCount base_target = target_window;
   if (is_at_full_bandwidth_) {
     // Add the max recently measured ack aggregation to CWND.
     target_window += sampler_.max_ack_height();
@@ -812,6 +840,10 @@ void BbrSender::CalculateCongestionWindow(QuicByteCount bytes_acked,
     // Add the most recent excess acked.  Because CWND never decreases in
     // STARTUP, this will automatically create a very localized max filter.
     target_window += excess_acked;
+  }
+  if (event_diagnostics_ != nullptr) {
+    event_diagnostics_->target_cwnd = target_window;
+    event_diagnostics_->cwnd_ack_aggregation = target_window - base_target;
   }
 
   // Instead of immediately setting the target CWND as the new one, BBR grows

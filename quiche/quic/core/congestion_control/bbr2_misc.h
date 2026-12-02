@@ -378,10 +378,11 @@ class QUICHE_EXPORT Bbr2NetworkModel {
                     QuicPacketNumber packet_number, QuicByteCount bytes,
                     HasRetransmittableData is_retransmittable);
 
-  void OnCongestionEventStart(QuicTime event_time,
-                              const AckedPacketVector& acked_packets,
-                              const LostPacketVector& lost_packets,
-                              Bbr2CongestionEvent* congestion_event);
+  void OnCongestionEventStart(
+      QuicTime event_time, const AckedPacketVector& acked_packets,
+      const LostPacketVector& lost_packets,
+      Bbr2CongestionEvent* congestion_event,
+      BbrCongestionEventDiagnostics* diagnostics = nullptr);
 
   void OnCongestionEventFinish(QuicPacketNumber least_unacked_packet,
                                const Bbr2CongestionEvent& congestion_event);
@@ -742,6 +743,9 @@ struct QUICHE_EXPORT Bbr2DebugState {
   QuicBandwidth pacing_rate = QuicBandwidth::Zero();
   bool last_sample_is_app_limited;
   QuicPacketNumber end_of_app_limited_phase;
+  float pacing_gain;
+  float cwnd_gain;
+  QuicByteCount bdp;
 
   // Mode-specific states.
   struct QUICHE_EXPORT Startup {

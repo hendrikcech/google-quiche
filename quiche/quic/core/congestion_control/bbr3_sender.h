@@ -114,6 +114,12 @@ class QUICHE_EXPORT Bbr3Sender final : public SendAlgorithmInterface {
 
   Bbr2DebugState ExportDebugState() const;
 
+  bool SetBbrCongestionEventDiagnostics(
+      BbrCongestionEventDiagnostics* diagnostics) override {
+    event_diagnostics_ = diagnostics;
+    return true;
+  }
+
   const Bbr2NetworkModel& GetNetworkModel() const { return model_; }
 
  private:
@@ -196,6 +202,7 @@ class QUICHE_EXPORT Bbr3Sender final : public SendAlgorithmInterface {
   Bbr2Params params_;
 
   Bbr2NetworkModel model_;
+  BbrCongestionEventDiagnostics* event_diagnostics_ = nullptr;
 
   const QuicByteCount initial_cwnd_;
   uint64_t max_ack_height_window_length_ = 10;

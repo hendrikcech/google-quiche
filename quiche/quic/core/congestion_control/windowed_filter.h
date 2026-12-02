@@ -81,16 +81,18 @@ class QUICHE_EXPORT WindowedFilter {
     window_length_ = window_length;
   }
 
+  TimeDeltaT window_length() const { return window_length_; }
+
   // Updates best estimates with |sample|, and expires and updates best
-  // estimates as necessary.
-  void Update(T new_sample, TimeT new_time) {
+  // estimates as necessary. Returns true if it reset all estimates.
+  bool Update(T new_sample, TimeT new_time) {
     // Reset all estimates if they have not yet been initialized, if new sample
     // is a new best, or if the newest recorded estimate is too old.
     if (estimates_[0].sample == zero_value_ ||
         Compare()(new_sample, estimates_[0].sample) ||
         new_time - estimates_[2].time > window_length_) {
       Reset(new_sample, new_time);
-      return;
+      return true;
     }
 
     if (Compare()(new_sample, estimates_[1].sample)) {
@@ -115,14 +117,14 @@ class QUICHE_EXPORT WindowedFilter {
         estimates_[0] = estimates_[1];
         estimates_[1] = estimates_[2];
       }
-      return;
+      return false;
     }
     if (estimates_[1].sample == estimates_[0].sample &&
         new_time - estimates_[1].time > window_length_ >> 2) {
       // A quarter of the window has passed without a better sample, so the
       // second-best estimate is taken from the second quarter of the window.
       estimates_[2] = estimates_[1] = Sample(new_sample, new_time);
-      return;
+      return false;
     }
 
     if (estimates_[2].sample == estimates_[1].sample &&
@@ -131,6 +133,7 @@ class QUICHE_EXPORT WindowedFilter {
       // a third-best estimate from the second half of the window.
       estimates_[2] = Sample(new_sample, new_time);
     }
+    return false;
   }
 
   // Resets all estimates to new sample.

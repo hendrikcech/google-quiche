@@ -8,7 +8,11 @@
 #include <cstdint>
 #include <optional>
 #include <ostream>
+#include <vector>
 
+#include "quiche/common/platform/api/quiche_export.h"
+#include "quiche/common/platform/api/quiche_logging.h"
+#include "quiche/common/quiche_circular_deque.h"
 #include "quiche/quic/core/congestion_control/send_algorithm_interface.h"
 #include "quiche/quic/core/congestion_control/windowed_filter.h"
 #include "quiche/quic/core/packet_number_indexed_queue.h"
@@ -19,9 +23,6 @@
 #include "quiche/quic/core/quic_types.h"
 #include "quiche/quic/core/quic_unacked_packet_map.h"
 #include "quiche/quic/platform/api/quic_flags.h"
-#include "quiche/common/platform/api/quiche_export.h"
-#include "quiche/common/platform/api/quiche_logging.h"
-#include "quiche/common/quiche_circular_deque.h"
 
 namespace quic {
 
@@ -109,6 +110,105 @@ struct QUICHE_EXPORT BandwidthSample {
   SendTimeState state_at_send;
 };
 
+struct QUICHE_EXPORT BandwidthSampleDiagnostic {
+  enum class Status {
+    kValid,
+    kSpuriousLoss,
+    kUntrackedPacket,
+    kNoPreviousAck,
+    kAckTimeNotIncreasing,
+    kAckBeforeSentTime,
+  };
+
+  QuicPacketNumber packet_number;
+  Status status = Status::kUntrackedPacket;
+  bool is_app_limited = false;
+  bool a0_from_candidate = false;
+  // True when the sample has ordered receiver timestamps at A0 and A1.
+  bool receiver_rate_available = false;
+  // True only when the receiver rate lowered min(send_rate, ack_rate).
+  bool receiver_rate_applied = false;
+
+  QuicBandwidth send_rate = QuicBandwidth::Infinite();
+  QuicBandwidth ack_rate = QuicBandwidth::Zero();
+  QuicBandwidth receiver_rate = QuicBandwidth::Infinite();
+  QuicBandwidth bandwidth = QuicBandwidth::Zero();
+  QuicTime::Delta send_interval = QuicTime::Delta::Zero();
+  QuicTime::Delta ack_interval = QuicTime::Delta::Zero();
+  QuicTime::Delta receiver_interval = QuicTime::Delta::Zero();
+  QuicTime::Delta rtt = QuicTime::Delta::Zero();
+  QuicByteCount send_bytes_delta = 0;
+  QuicByteCount ack_bytes_delta = 0;
+  QuicByteCount receiver_bytes_delta = 0;
+
+  QuicTime sent_time = QuicTime::Zero();
+  QuicTime previous_acked_sent_time = QuicTime::Zero();
+  QuicTime previous_acked_time = QuicTime::Zero();
+  QuicTime a0_ack_time = QuicTime::Zero();
+  QuicTime ack_time = QuicTime::Zero();
+  QuicByteCount total_bytes_sent_at_send = 0;
+  QuicByteCount total_bytes_sent_at_previous_ack = 0;
+  QuicByteCount total_bytes_acked_at_send = 0;
+  QuicByteCount total_bytes_acked_at_a0 = 0;
+  QuicByteCount total_bytes_acked_at_ack = 0;
+  std::optional<QuicReceiveTime> previous_acked_receive_time = std::nullopt;
+  std::optional<QuicReceiveTime> a0_receive_time = std::nullopt;
+  std::optional<QuicReceiveTime> receive_time = std::nullopt;
+};
+
+struct QUICHE_EXPORT AckAggregationDiagnostic {
+  enum class ResetReason {
+    kNone,
+    kInitialEpoch,
+    kFullRound,
+    kBelowThreshold,
+  };
+
+  bool has_acked_packets = false;
+  bool has_lost_packets = false;
+  bool loss_only_event = false;
+  bool zero_newly_acked_bytes = false;
+  bool tracker_updated = false;
+  bool is_new_max_bandwidth = false;
+  bool filter_recalculation_enabled = false;
+  bool filter_recalculated = false;
+  bool filter_reset = false;
+  bool start_new_epoch_after_full_round = false;
+  bool epoch_reset = false;
+  ResetReason reset_reason = ResetReason::kNone;
+
+  QuicPacketNumber last_sent_packet_before_epoch;
+  QuicPacketNumber last_acked_packet;
+  uint64_t epoch_id_before = 0;
+  uint64_t epoch_id = 0;
+  QuicRoundTripCount filter_window_length = 0;
+  QuicByteCount newly_acked_bytes = 0;
+  QuicByteCount epoch_bytes_before = 0;
+  QuicByteCount epoch_bytes_after = 0;
+  QuicByteCount expected_bytes_acked = 0;
+  QuicByteCount extra_acked = 0;
+  QuicByteCount max_ack_height_before = 0;
+  QuicByteCount max_ack_height_after = 0;
+  QuicTime epoch_start_time_before = QuicTime::Zero();
+  QuicTime epoch_start_time_after = QuicTime::Zero();
+  QuicTime::Delta epoch_duration_before = QuicTime::Delta::Zero();
+  QuicTime::Delta epoch_duration_after = QuicTime::Delta::Zero();
+  QuicBandwidth bandwidth_estimate = QuicBandwidth::Zero();
+  double bandwidth_threshold = 0;
+  bool expected_bytes_acked_computed = false;
+};
+
+// Optional typed instrumentation for one congestion event. The sampler clears
+// both outputs on every call; per-packet entries are populated only when
+// collect_sample_details is true.
+struct QUICHE_EXPORT BbrSamplerDiagnostics {
+  bool collect_sample_details = false;
+  bool overestimate_avoidance_enabled = false;
+  bool limit_max_ack_height_tracker_by_send_rate = false;
+  std::vector<BandwidthSampleDiagnostic> samples;
+  AckAggregationDiagnostic ack_aggregation;
+};
+
 // MaxAckHeightTracker is part of the BandwidthSampler. It is called after every
 // ack event to keep track the degree of ack aggregation(a.k.a "ack height").
 class QUICHE_EXPORT MaxAckHeightTracker {
@@ -125,7 +225,8 @@ class QUICHE_EXPORT MaxAckHeightTracker {
                        QuicRoundTripCount round_trip_count,
                        QuicPacketNumber last_sent_packet_number,
                        QuicPacketNumber last_acked_packet_number,
-                       QuicTime ack_time, QuicByteCount bytes_acked);
+                       QuicTime ack_time, QuicByteCount bytes_acked,
+                       AckAggregationDiagnostic* diagnostics = nullptr);
 
   void SetFilterWindowLength(QuicRoundTripCount length) {
     max_ack_height_filter_.SetWindowLength(length);
@@ -159,6 +260,11 @@ class QUICHE_EXPORT MaxAckHeightTracker {
   }
 
  private:
+  friend class BandwidthSampler;
+
+  void Snapshot(QuicTime event_time,
+                AckAggregationDiagnostic& diagnostics) const;
+
   // Tracks the maximum number of bytes acked faster than the estimated
   // bandwidth.
   using MaxAckHeightFilter =
@@ -349,9 +455,15 @@ class QUICHE_EXPORT BandwidthSampler : public BandwidthSamplerInterface {
       const LostPacketVector& lost_packets, QuicBandwidth max_bandwidth,
       QuicBandwidth est_bandwidth_upper_bound,
       QuicRoundTripCount round_trip_count) override;
+  CongestionEventSample OnCongestionEvent(
+      QuicTime ack_time, const AckedPacketVector& acked_packets,
+      const LostPacketVector& lost_packets, QuicBandwidth max_bandwidth,
+      QuicBandwidth est_bandwidth_upper_bound,
+      QuicRoundTripCount round_trip_count, BbrSamplerDiagnostics* diagnostics);
   QuicByteCount OnAckEventEnd(QuicBandwidth bandwidth_estimate,
                               bool is_new_max_bandwidth,
-                              QuicRoundTripCount round_trip_count);
+                              QuicRoundTripCount round_trip_count,
+                              AckAggregationDiagnostic* diagnostics = nullptr);
 
   void OnAppLimited() override;
 
@@ -540,8 +652,9 @@ class QUICHE_EXPORT BandwidthSampler : public BandwidthSamplerInterface {
     SendTimeState send_time_state_;
   };
 
-  BandwidthSample OnPacketAcknowledged(QuicTime ack_time,
-                                       const AckedPacket& acked_packet);
+  BandwidthSample OnPacketAcknowledged(
+      QuicTime ack_time, const AckedPacket& acked_packet,
+      BandwidthSampleDiagnostic* diagnostic = nullptr);
 
   SendTimeState OnPacketLost(QuicPacketNumber packet_number,
                              QuicPacketLength bytes_lost);
@@ -624,7 +737,8 @@ class QUICHE_EXPORT BandwidthSampler : public BandwidthSamplerInterface {
   // retrieving and removing |sent_packet|.
   BandwidthSample OnPacketAcknowledgedInner(
       QuicTime ack_time, const AckedPacket& acked_packet,
-      const ConnectionStateOnSentPacket& sent_packet);
+      const ConnectionStateOnSentPacket& sent_packet,
+      BandwidthSampleDiagnostic* diagnostic);
 
   MaxAckHeightTracker max_ack_height_tracker_;
   QuicByteCount total_bytes_acked_after_last_ack_event_ = 0;

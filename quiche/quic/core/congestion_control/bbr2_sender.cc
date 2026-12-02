@@ -285,7 +285,7 @@ void Bbr2Sender::OnCongestionEvent(bool /*rtt_updated*/,
       BBR2_MODE_DISPATCH(IsProbingForBandwidth());
 
   model_.OnCongestionEventStart(event_time, acked_packets, lost_packets,
-                                &congestion_event);
+                                &congestion_event, event_diagnostics_);
 
   if (InSlowStart()) {
     if (!lost_packets.empty()) {
@@ -400,6 +400,7 @@ void Bbr2Sender::UpdatePacingRate(QuicByteCount bytes_acked) {
 
 void Bbr2Sender::UpdateCongestionWindow(QuicByteCount bytes_acked) {
   QuicByteCount target_cwnd = GetTargetCongestionWindow(model_.cwnd_gain());
+  const QuicByteCount base_target = target_cwnd;
 
   const QuicByteCount prior_cwnd = cwnd_;
   if (model_.full_bandwidth_reached() || Params().startup_include_extra_acked) {
@@ -407,6 +408,10 @@ void Bbr2Sender::UpdateCongestionWindow(QuicByteCount bytes_acked) {
     cwnd_ = std::min(prior_cwnd + bytes_acked, target_cwnd);
   } else if (prior_cwnd < target_cwnd || prior_cwnd < 2 * initial_cwnd_) {
     cwnd_ = prior_cwnd + bytes_acked;
+  }
+  if (event_diagnostics_ != nullptr) {
+    event_diagnostics_->target_cwnd = target_cwnd;
+    event_diagnostics_->cwnd_ack_aggregation = target_cwnd - base_target;
   }
   const QuicByteCount desired_cwnd = cwnd_;
 
@@ -525,6 +530,9 @@ Bbr2DebugState Bbr2Sender::ExportDebugState() const {
   s.pacing_rate = pacing_rate_;
   s.last_sample_is_app_limited = last_sample_is_app_limited_;
   s.end_of_app_limited_phase = model_.end_of_app_limited_phase();
+  s.pacing_gain = model_.pacing_gain();
+  s.cwnd_gain = model_.cwnd_gain();
+  s.bdp = model_.BDP(s.bandwidth_est);
 
   s.startup = startup_.ExportDebugState();
   s.drain = drain_.ExportDebugState();

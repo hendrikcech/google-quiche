@@ -747,6 +747,226 @@ TEST_P(BandwidthSamplerTest, AckTimeBeforeSentTime) {
   }
 }
 
+TEST_P(BandwidthSamplerTest, DiagnosticsCaptureSampleRatesAndReceiverClamp) {
+  const QuicTime::Delta kInterval = QuicTime::Delta::FromMilliseconds(10);
+  const auto receive_time = [](int64_t milliseconds) {
+    return QuicReceiveTime::FromPeerTime(
+               QuicTime::Delta::FromMilliseconds(milliseconds))
+        .value();
+  };
+  BbrSamplerDiagnostics diagnostics;
+  diagnostics.collect_sample_details = true;
+
+  SendPacket(1);
+  clock_.AdvanceTime(kInterval);
+  SendPacket(2);
+  clock_.AdvanceTime(kInterval);
+  bytes_in_flight_ -= kRegularPacketSize;
+  sampler_.OnCongestionEvent(
+      clock_.Now(), {MakeAckedPacket(1, receive_time(100))}, {}, max_bandwidth_,
+      est_bandwidth_upper_bound_, round_trip_count_, &diagnostics);
+  ASSERT_EQ(1u, diagnostics.samples.size());
+  EXPECT_FALSE(diagnostics.samples.front().receiver_rate_available);
+  EXPECT_FALSE(diagnostics.samples.front().receiver_rate_applied);
+
+  clock_.AdvanceTime(kInterval);
+  SendPacket(3);
+  clock_.AdvanceTime(kInterval);
+  bytes_in_flight_ -= kRegularPacketSize;
+  sampler_.OnCongestionEvent(
+      clock_.Now(), {MakeAckedPacket(3, receive_time(140))}, {}, max_bandwidth_,
+      est_bandwidth_upper_bound_, round_trip_count_, &diagnostics);
+
+  ASSERT_EQ(1u, diagnostics.samples.size());
+  const BandwidthSampleDiagnostic& sample = diagnostics.samples.front();
+  EXPECT_EQ(QuicPacketNumber(3), sample.packet_number);
+  EXPECT_EQ(BandwidthSampleDiagnostic::Status::kValid, sample.status);
+  EXPECT_FALSE(sample.is_app_limited);
+  EXPECT_EQ(GetParam().overestimate_avoidance, sample.a0_from_candidate);
+  EXPECT_EQ(kInterval * 3, sample.send_interval);
+  EXPECT_EQ(2 * kRegularPacketSize, sample.send_bytes_delta);
+  EXPECT_EQ(kInterval * 2, sample.ack_interval);
+  EXPECT_EQ(kRegularPacketSize, sample.ack_bytes_delta);
+  EXPECT_EQ(QuicTime::Delta::FromMilliseconds(40), sample.receiver_interval);
+  EXPECT_EQ(kRegularPacketSize, sample.receiver_bytes_delta);
+  EXPECT_EQ(QuicBandwidth::FromBytesAndTimeDelta(
+                kRegularPacketSize, QuicTime::Delta::FromMilliseconds(20)),
+            sample.ack_rate);
+  EXPECT_EQ(QuicBandwidth::FromBytesAndTimeDelta(
+                kRegularPacketSize, QuicTime::Delta::FromMilliseconds(40)),
+            sample.receiver_rate);
+  EXPECT_TRUE(sample.receiver_rate_available);
+  EXPECT_TRUE(sample.receiver_rate_applied);
+  EXPECT_EQ(sample.receiver_rate, sample.bandwidth);
+  EXPECT_EQ(QuicTime::Delta::FromMilliseconds(10), sample.rtt);
+  ASSERT_TRUE(sample.a0_receive_time.has_value());
+  ASSERT_TRUE(sample.receive_time.has_value());
+  EXPECT_EQ(QuicTime::Delta::FromMilliseconds(100),
+            sample.a0_receive_time->raw_value());
+  EXPECT_EQ(sample.previous_acked_time, sample.a0_ack_time);
+  EXPECT_EQ(QuicTime::Delta::FromMilliseconds(140),
+            sample.receive_time->raw_value());
+  EXPECT_EQ(3 * kRegularPacketSize, sample.total_bytes_sent_at_send);
+  EXPECT_EQ(kRegularPacketSize, sample.total_bytes_acked_at_a0);
+  EXPECT_EQ(2 * kRegularPacketSize, sample.total_bytes_acked_at_ack);
+}
+
+TEST_P(BandwidthSamplerTest, DiagnosticsDistinguishPacketAndEventOutcomes) {
+  BbrSamplerDiagnostics diagnostics;
+  diagnostics.collect_sample_details = true;
+  AckedPacket spurious(QuicPacketNumber(90), /*bytes_acked=*/0, std::nullopt);
+  spurious.spurious_loss = true;
+  AckedPacket untracked(QuicPacketNumber(91), kRegularPacketSize, std::nullopt);
+  sampler_.OnCongestionEvent(clock_.Now(), {spurious, untracked}, {},
+                             max_bandwidth_, est_bandwidth_upper_bound_,
+                             round_trip_count_, &diagnostics);
+
+  ASSERT_EQ(2u, diagnostics.samples.size());
+  EXPECT_EQ(BandwidthSampleDiagnostic::Status::kSpuriousLoss,
+            diagnostics.samples[0].status);
+  EXPECT_EQ(BandwidthSampleDiagnostic::Status::kUntrackedPacket,
+            diagnostics.samples[1].status);
+  EXPECT_TRUE(diagnostics.ack_aggregation.has_acked_packets);
+  EXPECT_FALSE(diagnostics.ack_aggregation.loss_only_event);
+  EXPECT_TRUE(diagnostics.ack_aggregation.zero_newly_acked_bytes);
+  EXPECT_FALSE(diagnostics.ack_aggregation.tracker_updated);
+  EXPECT_EQ(GetParam().overestimate_avoidance,
+            diagnostics.overestimate_avoidance_enabled);
+  EXPECT_FALSE(diagnostics.limit_max_ack_height_tracker_by_send_rate);
+
+  const size_t sample_capacity = diagnostics.samples.capacity();
+  sampler_.OnCongestionEvent(
+      clock_.Now(), {}, {LostPacket(QuicPacketNumber(92), kRegularPacketSize)},
+      max_bandwidth_, est_bandwidth_upper_bound_, round_trip_count_,
+      &diagnostics);
+  EXPECT_TRUE(diagnostics.samples.empty());
+  EXPECT_EQ(sample_capacity, diagnostics.samples.capacity());
+  EXPECT_FALSE(diagnostics.ack_aggregation.has_acked_packets);
+  EXPECT_TRUE(diagnostics.ack_aggregation.has_lost_packets);
+  EXPECT_TRUE(diagnostics.ack_aggregation.loss_only_event);
+  EXPECT_FALSE(diagnostics.ack_aggregation.zero_newly_acked_bytes);
+  EXPECT_FALSE(diagnostics.ack_aggregation.tracker_updated);
+
+  diagnostics.collect_sample_details = false;
+  sampler_.OnCongestionEvent(clock_.Now(), {untracked}, {}, max_bandwidth_,
+                             est_bandwidth_upper_bound_, round_trip_count_,
+                             &diagnostics);
+  EXPECT_TRUE(diagnostics.samples.empty());
+  EXPECT_EQ(sample_capacity, diagnostics.samples.capacity());
+}
+
+TEST_P(BandwidthSamplerTest, DiagnosticsCaptureAckAggregationTransitions) {
+  const QuicTime::Delta kSendInterval = QuicTime::Delta::FromMilliseconds(10);
+  BbrSamplerDiagnostics diagnostics;
+  diagnostics.collect_sample_details = true;
+  sampler_.SetMaxAckHeightTrackerWindowLength(7);
+
+  SendPacket(1);
+  clock_.AdvanceTime(kSendInterval);
+  bytes_in_flight_ -= kRegularPacketSize;
+  sampler_.OnCongestionEvent(clock_.Now(), {MakeAckedPacket(1, std::nullopt)},
+                             {}, max_bandwidth_, est_bandwidth_upper_bound_,
+                             round_trip_count_, &diagnostics);
+  EXPECT_TRUE(diagnostics.ack_aggregation.epoch_reset);
+  EXPECT_EQ(AckAggregationDiagnostic::ResetReason::kInitialEpoch,
+            diagnostics.ack_aggregation.reset_reason);
+  EXPECT_EQ(1u, diagnostics.ack_aggregation.epoch_id);
+  EXPECT_EQ(0u, diagnostics.ack_aggregation.epoch_id_before);
+  EXPECT_TRUE(diagnostics.ack_aggregation.tracker_updated);
+  EXPECT_EQ(kRegularPacketSize, diagnostics.ack_aggregation.newly_acked_bytes);
+  EXPECT_EQ(7u, diagnostics.ack_aggregation.filter_window_length);
+
+  sampler_.SetReduceExtraAckedOnBandwidthIncrease(true);
+  est_bandwidth_upper_bound_ = QuicBandwidth::FromBytesPerSecond(1000);
+  clock_.AdvanceTime(kSendInterval);
+  SendPacket(2);
+  clock_.AdvanceTime(QuicTime::Delta::FromMilliseconds(1));
+  bytes_in_flight_ -= kRegularPacketSize;
+  sampler_.OnCongestionEvent(clock_.Now(), {MakeAckedPacket(2, std::nullopt)},
+                             {}, max_bandwidth_, est_bandwidth_upper_bound_,
+                             round_trip_count_, &diagnostics);
+
+  const AckAggregationDiagnostic& aggregation = diagnostics.ack_aggregation;
+  EXPECT_FALSE(aggregation.epoch_reset);
+  EXPECT_EQ(AckAggregationDiagnostic::ResetReason::kNone,
+            aggregation.reset_reason);
+  EXPECT_EQ(1u, aggregation.epoch_id);
+  EXPECT_EQ(1u, aggregation.epoch_id_before);
+  EXPECT_EQ(kRegularPacketSize, aggregation.epoch_bytes_before);
+  EXPECT_EQ(2 * kRegularPacketSize, aggregation.epoch_bytes_after);
+  EXPECT_EQ(QuicTime::Delta::FromMilliseconds(11),
+            aggregation.epoch_duration_before);
+  EXPECT_EQ(aggregation.epoch_duration_before,
+            aggregation.epoch_duration_after);
+  EXPECT_EQ(kRegularPacketSize, aggregation.newly_acked_bytes);
+  EXPECT_EQ(est_bandwidth_upper_bound_, aggregation.bandwidth_estimate);
+  EXPECT_EQ(est_bandwidth_upper_bound_ * aggregation.epoch_duration_before,
+            aggregation.expected_bytes_acked);
+  EXPECT_TRUE(aggregation.expected_bytes_acked_computed);
+  EXPECT_TRUE(aggregation.tracker_updated);
+  EXPECT_EQ(2 * kRegularPacketSize - aggregation.expected_bytes_acked,
+            aggregation.extra_acked);
+  EXPECT_TRUE(aggregation.is_new_max_bandwidth);
+  EXPECT_TRUE(aggregation.filter_recalculation_enabled);
+  EXPECT_TRUE(aggregation.filter_recalculated);
+  EXPECT_TRUE(aggregation.filter_reset);
+  EXPECT_EQ(aggregation.extra_acked, aggregation.max_ack_height_after);
+  EXPECT_GT(aggregation.max_ack_height_after, 0u);
+
+  clock_.AdvanceTime(QuicTime::Delta::FromSeconds(5));
+  SendPacket(3);
+  clock_.AdvanceTime(kSendInterval);
+  bytes_in_flight_ -= kRegularPacketSize;
+  sampler_.OnCongestionEvent(clock_.Now(), {MakeAckedPacket(3, std::nullopt)},
+                             {}, max_bandwidth_, est_bandwidth_upper_bound_,
+                             round_trip_count_, &diagnostics);
+
+  EXPECT_EQ(AckAggregationDiagnostic::ResetReason::kBelowThreshold,
+            aggregation.reset_reason);
+  EXPECT_EQ(1u, aggregation.epoch_id_before);
+  EXPECT_EQ(2u, aggregation.epoch_id);
+  EXPECT_TRUE(aggregation.expected_bytes_acked_computed);
+  EXPECT_EQ(5021u, aggregation.expected_bytes_acked);
+  EXPECT_EQ(0u, aggregation.extra_acked);
+  EXPECT_EQ(2 * kRegularPacketSize, aggregation.epoch_bytes_before);
+  EXPECT_EQ(kRegularPacketSize, aggregation.epoch_bytes_after);
+  EXPECT_EQ(QuicTime::Delta::Zero(), aggregation.epoch_duration_after);
+}
+
+TEST_P(BandwidthSamplerTest, DiagnosticsExplainFullRoundAggregationReset) {
+  const QuicTime::Delta kInterval = QuicTime::Delta::FromMilliseconds(10);
+  BbrSamplerDiagnostics diagnostics;
+  diagnostics.collect_sample_details = true;
+  sampler_.SetStartNewAggregationEpochAfterFullRound(true);
+
+  SendPacket(1);
+  clock_.AdvanceTime(kInterval);
+  bytes_in_flight_ -= kRegularPacketSize;
+  sampler_.OnCongestionEvent(clock_.Now(), {MakeAckedPacket(1, std::nullopt)},
+                             {}, max_bandwidth_, est_bandwidth_upper_bound_,
+                             round_trip_count_, &diagnostics);
+  ASSERT_EQ(AckAggregationDiagnostic::ResetReason::kInitialEpoch,
+            diagnostics.ack_aggregation.reset_reason);
+
+  clock_.AdvanceTime(kInterval);
+  SendPacket(2);
+  clock_.AdvanceTime(kInterval);
+  bytes_in_flight_ -= kRegularPacketSize;
+  sampler_.OnCongestionEvent(clock_.Now(), {MakeAckedPacket(2, std::nullopt)},
+                             {}, max_bandwidth_, est_bandwidth_upper_bound_,
+                             round_trip_count_, &diagnostics);
+
+  const AckAggregationDiagnostic& aggregation = diagnostics.ack_aggregation;
+  EXPECT_TRUE(aggregation.epoch_reset);
+  EXPECT_EQ(AckAggregationDiagnostic::ResetReason::kFullRound,
+            aggregation.reset_reason);
+  EXPECT_TRUE(aggregation.start_new_epoch_after_full_round);
+  EXPECT_EQ(QuicPacketNumber(1), aggregation.last_sent_packet_before_epoch);
+  EXPECT_EQ(QuicPacketNumber(2), aggregation.last_acked_packet);
+  EXPECT_EQ(1u, aggregation.epoch_id_before);
+  EXPECT_EQ(2u, aggregation.epoch_id);
+}
+
 class MaxAckHeightTrackerTest : public QuicTest {
  protected:
   MaxAckHeightTrackerTest() : tracker_(/*initial_filter_window=*/10) {

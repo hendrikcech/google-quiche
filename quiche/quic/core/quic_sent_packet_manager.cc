@@ -393,7 +393,8 @@ void QuicSentPacketManager::PostProcessNewlyAckedPackets(
   MaybeInvokeCongestionEvent(
       rtt_updated, prior_bytes_in_flight, ack_receive_time, ecn_counts,
       peer_ack_ecn_counts_[QuicUtils::GetPacketNumberSpace(
-          ack_decrypted_level)]);
+          ack_decrypted_level)],
+      ack_packet_number);
   unacked_packets_.RemoveObsoletePackets();
 
   sustained_bandwidth_recorder_.RecordEstimate(
@@ -429,7 +430,7 @@ void QuicSentPacketManager::PostProcessNewlyAckedPackets(
 void QuicSentPacketManager::MaybeInvokeCongestionEvent(
     bool rtt_updated, QuicByteCount prior_in_flight, QuicTime event_time,
     std::optional<QuicEcnCounts> ecn_counts,
-    const QuicEcnCounts& previous_counts) {
+    const QuicEcnCounts& previous_counts, QuicPacketNumber ack_packet_number) {
   if (!rtt_updated && packets_acked_.empty() && packets_lost_.empty()) {
     return;
   }
@@ -449,6 +450,18 @@ void QuicSentPacketManager::MaybeInvokeCongestionEvent(
     }
     newly_acked_ce = ecn_counts->ce - previous_counts.ce;
   }
+  std::optional<BbrCongestionEventDiagnostics> diagnostics;
+  QuicByteCount prior_cwnd = 0;
+  if (debug_delegate_ != nullptr) {
+    if (auto* sampler = debug_delegate_->GetBbrSamplerDiagnostics()) {
+      diagnostics.emplace().sampler = sampler;
+      if (send_algorithm_->SetBbrCongestionEventDiagnostics(&*diagnostics)) {
+        prior_cwnd = GetCongestionWindowInBytes();
+      } else {
+        diagnostics.reset();
+      }
+    }
+  }
   if (using_pacing_) {
     pacing_sender_.OnCongestionEvent(rtt_updated, prior_in_flight, event_time,
                                      packets_acked_, packets_lost_,
@@ -457,6 +470,13 @@ void QuicSentPacketManager::MaybeInvokeCongestionEvent(
     send_algorithm_->OnCongestionEvent(rtt_updated, prior_in_flight, event_time,
                                        packets_acked_, packets_lost_,
                                        newly_acked_ect, newly_acked_ce);
+  }
+  if (diagnostics.has_value()) {
+    send_algorithm_->SetBbrCongestionEventDiagnostics(nullptr);
+    debug_delegate_->OnBbrCongestionEvent(
+        {ack_packet_number, event_time, prior_in_flight, prior_cwnd,
+         rtt_updated, ecn_counts.has_value(), newly_acked_ect, newly_acked_ce},
+        packets_acked_, packets_lost_, *diagnostics);
   }
   if (debug_delegate_ != nullptr && !overshooting_detected &&
       stats_->overshooting_detected_with_network_parameters_adjusted) {
@@ -834,9 +854,9 @@ QuicSentPacketManager::OnRetransmissionTimeout() {
       QuicByteCount prior_in_flight = unacked_packets_.bytes_in_flight();
       const QuicTime now = clock_->Now();
       InvokeLossDetection(now);
-      MaybeInvokeCongestionEvent(false, prior_in_flight, now,
-                                 std::optional<QuicEcnCounts>(),
-                                 peer_ack_ecn_counts_[APPLICATION_DATA]);
+      MaybeInvokeCongestionEvent(false, prior_in_flight, now, std::nullopt,
+                                 peer_ack_ecn_counts_[APPLICATION_DATA],
+                                 QuicPacketNumber());
       return LOSS_MODE;
     }
     case PTO_MODE:

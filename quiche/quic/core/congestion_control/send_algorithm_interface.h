@@ -8,8 +8,10 @@
 #define QUICHE_QUIC_CORE_CONGESTION_CONTROL_SEND_ALGORITHM_INTERFACE_H_
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
+#include "quiche/common/platform/api/quiche_export.h"
 #include "quiche/quic/core/crypto/quic_random.h"
 #include "quiche/quic/core/quic_bandwidth.h"
 #include "quiche/quic/core/quic_clock.h"
@@ -20,7 +22,6 @@
 #include "quiche/quic/core/quic_time.h"
 #include "quiche/quic/core/quic_types.h"
 #include "quiche/quic/core/quic_unacked_packet_map.h"
-#include "quiche/common/platform/api/quiche_export.h"
 
 namespace quic {
 
@@ -28,6 +29,20 @@ using QuicRoundTripCount = uint64_t;
 
 class CachedNetworkParameters;
 class RttStats;
+struct BbrSamplerDiagnostics;
+
+// Optional output for a single BBR congestion event. The caller owns both
+// this object and the sampler diagnostics.
+struct QUICHE_EXPORT BbrCongestionEventDiagnostics {
+  BbrSamplerDiagnostics* sampler = nullptr;
+  QuicBandwidth sample_max_bandwidth = QuicBandwidth::Zero();
+  std::optional<bool> max_sample_is_app_limited;
+  std::optional<bool> last_packet_is_app_limited;
+  bool bandwidth_filter_admitted = false;
+  bool ack_height_filter_reset_after_update = false;
+  std::optional<QuicByteCount> target_cwnd;
+  QuicByteCount cwnd_ack_aggregation = 0;
+};
 
 class QUICHE_EXPORT SendAlgorithmInterface {
  public:
@@ -115,6 +130,13 @@ class QUICHE_EXPORT SendAlgorithmInterface {
                                  const LostPacketVector& lost_packets,
                                  QuicPacketCount num_ect,
                                  QuicPacketCount num_ce) = 0;
+
+  // Returns true if the algorithm supports the diagnostic output. A non-null
+  // sink is installed only for the duration of one OnCongestionEvent call.
+  virtual bool SetBbrCongestionEventDiagnostics(
+      BbrCongestionEventDiagnostics* /*diagnostics*/) {
+    return false;
+  }
 
   // Inform that we sent |bytes| to the wire, and if the packet is
   // retransmittable.  |bytes_in_flight| is the number of bytes in flight before

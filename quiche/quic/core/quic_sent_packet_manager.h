@@ -60,6 +60,18 @@ class QUICHE_EXPORT QuicSentPacketManager {
   // the packet manager or connection as a result of these callbacks.
   class QUICHE_EXPORT DebugDelegate {
    public:
+    struct QUICHE_EXPORT CongestionEvent {
+      // Uninitialized for a loss detection timer.
+      QuicPacketNumber ack_packet_number;
+      QuicTime time;
+      QuicByteCount prior_in_flight;
+      QuicByteCount prior_cwnd;
+      bool rtt_updated;
+      bool has_ecn_counts;
+      QuicPacketCount newly_acked_ect;
+      QuicPacketCount newly_acked_ce;
+    };
+
     struct QUICHE_EXPORT SendParameters {
       CongestionControlType congestion_control_type;
       bool use_pacing;
@@ -98,6 +110,17 @@ class QUICHE_EXPORT QuicSentPacketManager {
     virtual void OnConfigProcessed(const SendParameters& /*parameters*/) {}
 
     virtual void OnSendAlgorithmChanged(CongestionControlType /*type*/) {}
+
+    virtual BbrSamplerDiagnostics* GetBbrSamplerDiagnostics() {
+      return nullptr;
+    }
+
+    // Called after the sender has processed the event, before its ACK and
+    // loss vectors are cleared.
+    virtual void OnBbrCongestionEvent(
+        const CongestionEvent& /*event*/, const AckedPacketVector& /*acked*/,
+        const LostPacketVector& /*lost*/,
+        const BbrCongestionEventDiagnostics& /*diagnostics*/) {}
   };
 
   // Interface which gets callbacks from the QuicSentPacketManager when
@@ -559,7 +582,8 @@ class QUICHE_EXPORT QuicSentPacketManager {
                                   QuicByteCount prior_in_flight,
                                   QuicTime event_time,
                                   std::optional<QuicEcnCounts> ecn_counts,
-                                  const QuicEcnCounts& previous_counts);
+                                  const QuicEcnCounts& previous_counts,
+                                  QuicPacketNumber ack_packet_number);
 
   // Removes the retransmittability and in flight properties from the packet at
   // |info| due to receipt by the peer.

@@ -42,15 +42,61 @@ std::ostream& operator<<(std::ostream& os, const SendTimeState& s) {
   return os;
 }
 
+void MaxAckHeightTracker::Snapshot(QuicTime event_time,
+                                   AckAggregationDiagnostic& d) const {
+  d.filter_recalculation_enabled = reduce_extra_acked_on_bandwidth_increase_;
+  d.start_new_epoch_after_full_round =
+      start_new_aggregation_epoch_after_full_round_;
+  d.epoch_id_before = d.epoch_id = num_ack_aggregation_epochs_;
+  d.filter_window_length = max_ack_height_filter_.window_length();
+  d.epoch_start_time_before = d.epoch_start_time_after =
+      aggregation_epoch_start_time_;
+  d.epoch_duration_before = d.epoch_duration_after =
+      aggregation_epoch_start_time_.IsInitialized()
+          ? event_time - aggregation_epoch_start_time_
+          : QuicTime::Delta::Zero();
+  d.epoch_bytes_before = d.epoch_bytes_after = aggregation_epoch_bytes_;
+  d.bandwidth_threshold = ack_aggregation_bandwidth_threshold_;
+  d.max_ack_height_before = d.max_ack_height_after = Get();
+  d.last_sent_packet_before_epoch = last_sent_packet_number_before_epoch_;
+}
+
 QuicByteCount MaxAckHeightTracker::Update(
     QuicBandwidth bandwidth_estimate, bool is_new_max_bandwidth,
     QuicRoundTripCount round_trip_count,
     QuicPacketNumber last_sent_packet_number,
     QuicPacketNumber last_acked_packet_number, QuicTime ack_time,
-    QuicByteCount bytes_acked) {
+    QuicByteCount bytes_acked, AckAggregationDiagnostic* diagnostics) {
+  if (diagnostics != nullptr) {
+    Snapshot(ack_time, *diagnostics);
+    diagnostics->tracker_updated = true;
+    diagnostics->newly_acked_bytes = bytes_acked;
+    diagnostics->is_new_max_bandwidth = is_new_max_bandwidth;
+    diagnostics->last_acked_packet = last_acked_packet_number;
+    diagnostics->bandwidth_estimate = bandwidth_estimate;
+  }
+  auto finish = [&](QuicByteCount extra_acked) {
+    if (diagnostics != nullptr) {
+      diagnostics->epoch_id = num_ack_aggregation_epochs_;
+      diagnostics->epoch_bytes_after = aggregation_epoch_bytes_;
+      diagnostics->epoch_start_time_after = aggregation_epoch_start_time_;
+      diagnostics->epoch_duration_after =
+          aggregation_epoch_start_time_ == QuicTime::Zero()
+              ? QuicTime::Delta::Zero()
+              : ack_time - aggregation_epoch_start_time_;
+      diagnostics->extra_acked = extra_acked;
+      diagnostics->max_ack_height_after = Get();
+    }
+    return extra_acked;
+  };
+
   bool force_new_epoch = false;
 
   if (reduce_extra_acked_on_bandwidth_increase_ && is_new_max_bandwidth) {
+    if (diagnostics != nullptr) {
+      diagnostics->filter_recalculated = true;
+      diagnostics->filter_reset = true;
+    }
     // Save and clear existing entries.
     ExtraAckedEvent best = max_ack_height_filter_.GetBest();
     ExtraAckedEvent second_best = max_ack_height_filter_.GetSecondBest();
@@ -99,13 +145,26 @@ QuicByteCount MaxAckHeightTracker::Update(
     aggregation_epoch_start_time_ = ack_time;
     last_sent_packet_number_before_epoch_ = last_sent_packet_number;
     ++num_ack_aggregation_epochs_;
-    return 0;
+    if (diagnostics != nullptr) {
+      diagnostics->epoch_reset = true;
+      diagnostics->reset_reason =
+          force_new_epoch
+              ? AckAggregationDiagnostic::ResetReason::kFullRound
+              : AckAggregationDiagnostic::ResetReason::kInitialEpoch;
+    }
+    return finish(0);
   }
 
   // Compute how many bytes are expected to be delivered, assuming max bandwidth
   // is correct.
   QuicTime::Delta aggregation_delta = ack_time - aggregation_epoch_start_time_;
   QuicByteCount expected_bytes_acked = bandwidth_estimate * aggregation_delta;
+  if (diagnostics != nullptr) {
+    diagnostics->expected_bytes_acked = expected_bytes_acked;
+    diagnostics->expected_bytes_acked_computed = true;
+    diagnostics->epoch_duration_before = aggregation_delta;
+    diagnostics->epoch_duration_after = aggregation_delta;
+  }
   // Reset the current aggregation epoch as soon as the ack arrival rate is less
   // than or equal to the max bandwidth.
   if (aggregation_epoch_bytes_ <=
@@ -126,7 +185,12 @@ QuicByteCount MaxAckHeightTracker::Update(
     aggregation_epoch_start_time_ = ack_time;
     last_sent_packet_number_before_epoch_ = last_sent_packet_number;
     ++num_ack_aggregation_epochs_;
-    return 0;
+    if (diagnostics != nullptr) {
+      diagnostics->epoch_reset = true;
+      diagnostics->reset_reason =
+          AckAggregationDiagnostic::ResetReason::kBelowThreshold;
+    }
+    return finish(0);
   }
 
   aggregation_epoch_bytes_ += bytes_acked;
@@ -145,8 +209,12 @@ QuicByteCount MaxAckHeightTracker::Update(
   new_event.extra_acked = extra_bytes_acked;
   new_event.bytes_acked = aggregation_epoch_bytes_;
   new_event.time_delta = aggregation_delta;
-  max_ack_height_filter_.Update(new_event, round_trip_count);
-  return extra_bytes_acked;
+  const bool filter_reset =
+      max_ack_height_filter_.Update(new_event, round_trip_count);
+  if (diagnostics != nullptr) {
+    diagnostics->filter_reset |= filter_reset;
+  }
+  return finish(extra_bytes_acked);
 }
 
 BandwidthSampler::BandwidthSampler(
@@ -286,6 +354,35 @@ BandwidthSampler::OnCongestionEvent(QuicTime ack_time,
                                     QuicBandwidth max_bandwidth,
                                     QuicBandwidth est_bandwidth_upper_bound,
                                     QuicRoundTripCount round_trip_count) {
+  return OnCongestionEvent(ack_time, acked_packets, lost_packets, max_bandwidth,
+                           est_bandwidth_upper_bound, round_trip_count,
+                           nullptr);
+}
+
+BandwidthSamplerInterface::CongestionEventSample
+BandwidthSampler::OnCongestionEvent(QuicTime ack_time,
+                                    const AckedPacketVector& acked_packets,
+                                    const LostPacketVector& lost_packets,
+                                    QuicBandwidth max_bandwidth,
+                                    QuicBandwidth est_bandwidth_upper_bound,
+                                    QuicRoundTripCount round_trip_count,
+                                    BbrSamplerDiagnostics* diagnostics) {
+  if (diagnostics != nullptr) {
+    diagnostics->samples.clear();
+    diagnostics->ack_aggregation = AckAggregationDiagnostic();
+    diagnostics->overestimate_avoidance_enabled = overestimate_avoidance_;
+    diagnostics->limit_max_ack_height_tracker_by_send_rate =
+        limit_max_ack_height_tracker_by_send_rate_;
+    diagnostics->ack_aggregation.has_acked_packets = !acked_packets.empty();
+    diagnostics->ack_aggregation.has_lost_packets = !lost_packets.empty();
+    diagnostics->ack_aggregation.loss_only_event =
+        acked_packets.empty() && !lost_packets.empty();
+  }
+  const bool capture_sample_details =
+      diagnostics != nullptr && diagnostics->collect_sample_details;
+  if (capture_sample_details) {
+    diagnostics->samples.reserve(acked_packets.size());
+  }
   CongestionEventSample event_sample;
 
   SendTimeState last_lost_packet_send_state;
@@ -301,6 +398,9 @@ BandwidthSampler::OnCongestionEvent(QuicTime ack_time,
   if (acked_packets.empty()) {
     // Only populate send state for a loss-only event.
     event_sample.last_packet_send_state = last_lost_packet_send_state;
+    if (diagnostics != nullptr) {
+      max_ack_height_tracker_.Snapshot(ack_time, diagnostics->ack_aggregation);
+    }
     return event_sample;
   }
 
@@ -312,9 +412,20 @@ BandwidthSampler::OnCongestionEvent(QuicTime ack_time,
       // should set the AckedPacket.bytes_acked to 0 before passing the packet
       // to the congestion controller.
       QUICHE_DCHECK_EQ(packet.bytes_acked, 0);
+      if (capture_sample_details) {
+        BandwidthSampleDiagnostic& diagnostic =
+            diagnostics->samples.emplace_back();
+        diagnostic.packet_number = packet.packet_number;
+        diagnostic.status = BandwidthSampleDiagnostic::Status::kSpuriousLoss;
+      }
       continue;
     }
-    BandwidthSample sample = OnPacketAcknowledged(ack_time, packet);
+    BandwidthSampleDiagnostic* sample_diagnostic = nullptr;
+    if (capture_sample_details) {
+      sample_diagnostic = &diagnostics->samples.emplace_back();
+    }
+    BandwidthSample sample =
+        OnPacketAcknowledged(ack_time, packet, sample_diagnostic);
     if (!sample.state_at_send.is_valid) {
       continue;
     }
@@ -359,19 +470,31 @@ BandwidthSampler::OnCongestionEvent(QuicTime ack_time,
     max_bandwidth = std::max(max_bandwidth, max_send_rate);
   }
   // TODO(ianswett): Why is the min being passed in here?
-  event_sample.extra_acked =
-      OnAckEventEnd(std::min(est_bandwidth_upper_bound, max_bandwidth),
-                    is_new_max_bandwidth, round_trip_count);
+  event_sample.extra_acked = OnAckEventEnd(
+      std::min(est_bandwidth_upper_bound, max_bandwidth), is_new_max_bandwidth,
+      round_trip_count,
+      diagnostics == nullptr ? nullptr : &diagnostics->ack_aggregation);
+  if (diagnostics != nullptr && !diagnostics->ack_aggregation.tracker_updated) {
+    max_ack_height_tracker_.Snapshot(ack_time, diagnostics->ack_aggregation);
+  }
 
   return event_sample;
 }
 
 QuicByteCount BandwidthSampler::OnAckEventEnd(
     QuicBandwidth bandwidth_estimate, bool is_new_max_bandwidth,
-    QuicRoundTripCount round_trip_count) {
+    QuicRoundTripCount round_trip_count,
+    AckAggregationDiagnostic* diagnostics) {
   const QuicByteCount newly_acked_bytes =
       total_bytes_acked_ - total_bytes_acked_after_last_ack_event_;
 
+  if (diagnostics != nullptr) {
+    diagnostics->newly_acked_bytes = newly_acked_bytes;
+    diagnostics->zero_newly_acked_bytes =
+        diagnostics->has_acked_packets && newly_acked_bytes == 0;
+    diagnostics->is_new_max_bandwidth = is_new_max_bandwidth;
+    diagnostics->bandwidth_estimate = bandwidth_estimate;
+  }
   if (newly_acked_bytes == 0) {
     return 0;
   }
@@ -379,7 +502,7 @@ QuicByteCount BandwidthSampler::OnAckEventEnd(
   QuicByteCount extra_acked = max_ack_height_tracker_.Update(
       bandwidth_estimate, is_new_max_bandwidth, round_trip_count,
       last_sent_packet_, last_acked_packet_, last_acked_packet_ack_time_,
-      newly_acked_bytes);
+      newly_acked_bytes, diagnostics);
   // If |extra_acked| is zero, i.e. this ack event marks the start of a new ack
   // aggregation epoch, save LessRecentPoint, which is the last ack point of the
   // previous epoch, as a A0 candidate.
@@ -391,24 +514,51 @@ QuicByteCount BandwidthSampler::OnAckEventEnd(
 }
 
 BandwidthSample BandwidthSampler::OnPacketAcknowledged(
-    QuicTime ack_time, const AckedPacket& acked_packet) {
+    QuicTime ack_time, const AckedPacket& acked_packet,
+    BandwidthSampleDiagnostic* diagnostic) {
   const QuicPacketNumber packet_number = acked_packet.packet_number;
+  if (diagnostic != nullptr) {
+    diagnostic->packet_number = packet_number;
+    diagnostic->ack_time = ack_time;
+    diagnostic->receive_time = acked_packet.receive_timestamp;
+  }
   last_acked_packet_ = packet_number;
   ConnectionStateOnSentPacket* sent_packet_pointer =
       connection_state_map_.GetEntry(packet_number);
   if (sent_packet_pointer == nullptr) {
     // See the TODO below.
+    if (diagnostic != nullptr) {
+      diagnostic->status = BandwidthSampleDiagnostic::Status::kUntrackedPacket;
+    }
     return BandwidthSample();
   }
-  BandwidthSample sample =
-      OnPacketAcknowledgedInner(ack_time, acked_packet, *sent_packet_pointer);
+  BandwidthSample sample = OnPacketAcknowledgedInner(
+      ack_time, acked_packet, *sent_packet_pointer, diagnostic);
   return sample;
 }
 
 BandwidthSample BandwidthSampler::OnPacketAcknowledgedInner(
     QuicTime ack_time, const AckedPacket& acked_packet,
-    const ConnectionStateOnSentPacket& sent_packet) {
+    const ConnectionStateOnSentPacket& sent_packet,
+    BandwidthSampleDiagnostic* diagnostic) {
   const QuicPacketNumber packet_number = acked_packet.packet_number;
+  if (diagnostic != nullptr) {
+    diagnostic->sent_time = sent_packet.sent_time();
+    diagnostic->previous_acked_sent_time =
+        sent_packet.last_acked_packet_sent_time();
+    diagnostic->previous_acked_time = sent_packet.last_acked_packet_ack_time();
+    diagnostic->previous_acked_receive_time =
+        sent_packet.last_acked_packet_receive_time();
+    diagnostic->total_bytes_sent_at_send =
+        sent_packet.send_time_state().total_bytes_sent;
+    diagnostic->total_bytes_sent_at_previous_ack =
+        sent_packet.total_bytes_sent_at_last_acked_packet();
+    diagnostic->total_bytes_acked_at_send =
+        sent_packet.send_time_state().total_bytes_acked;
+    diagnostic->total_bytes_acked_at_ack =
+        total_bytes_acked_ + sent_packet.size();
+    diagnostic->is_app_limited = sent_packet.send_time_state().is_app_limited;
+  }
   total_bytes_acked_ += sent_packet.size();
   total_bytes_sent_at_last_acked_packet_ =
       sent_packet.send_time_state().total_bytes_sent;
@@ -438,6 +588,9 @@ BandwidthSample BandwidthSampler::OnPacketAcknowledgedInner(
   if (sent_packet.last_acked_packet_sent_time() == QuicTime::Zero()) {
     QUIC_BUG(quic_bug_10437_4)
         << "sent_packet.last_acked_packet_sent_time is zero";
+    if (diagnostic != nullptr) {
+      diagnostic->status = BandwidthSampleDiagnostic::Status::kNoPreviousAck;
+    }
     return BandwidthSample();
   }
 
@@ -445,20 +598,36 @@ BandwidthSample BandwidthSampler::OnPacketAcknowledgedInner(
   // current send rate sample and use only the ack rate.
   QuicBandwidth send_rate = QuicBandwidth::Infinite();
   if (sent_packet.sent_time() > sent_packet.last_acked_packet_sent_time()) {
-    send_rate = QuicBandwidth::FromBytesAndTimeDelta(
+    const QuicTime::Delta send_interval =
+        sent_packet.sent_time() - sent_packet.last_acked_packet_sent_time();
+    const QuicByteCount send_bytes_delta =
         sent_packet.send_time_state().total_bytes_sent -
-            sent_packet.total_bytes_sent_at_last_acked_packet(),
-        sent_packet.sent_time() - sent_packet.last_acked_packet_sent_time());
+        sent_packet.total_bytes_sent_at_last_acked_packet();
+    send_rate =
+        QuicBandwidth::FromBytesAndTimeDelta(send_bytes_delta, send_interval);
+    if (diagnostic != nullptr) {
+      diagnostic->send_interval = send_interval;
+      diagnostic->send_bytes_delta = send_bytes_delta;
+      diagnostic->send_rate = send_rate;
+    }
   }
 
   AckPoint a0;
-  if (overestimate_avoidance_ &&
-      ChooseA0Point(sent_packet.send_time_state().total_bytes_acked, &a0)) {
+  const bool a0_from_candidate =
+      overestimate_avoidance_ &&
+      ChooseA0Point(sent_packet.send_time_state().total_bytes_acked, &a0);
+  if (a0_from_candidate) {
     QUIC_DVLOG(2) << "Using a0 point: " << a0;
   } else {
     a0.ack_time = sent_packet.last_acked_packet_ack_time(),
     a0.receive_time = sent_packet.last_acked_packet_receive_time();
     a0.total_bytes_acked = sent_packet.send_time_state().total_bytes_acked;
+  }
+  if (diagnostic != nullptr) {
+    diagnostic->a0_from_candidate = a0_from_candidate;
+    diagnostic->a0_ack_time = a0.ack_time;
+    diagnostic->total_bytes_acked_at_a0 = a0.total_bytes_acked;
+    diagnostic->a0_receive_time = a0.receive_time;
   }
 
   // During the slope calculation, ensure that ack time of the current packet is
@@ -482,10 +651,22 @@ BandwidthSample BandwidthSampler::OnPacketAcknowledgedInner(
         << ", total_bytes_acked_:" << total_bytes_acked_
         << ", overestimate_avoidance_:" << overestimate_avoidance_
         << ", sent_packet:" << sent_packet;
+    if (diagnostic != nullptr) {
+      diagnostic->status =
+          BandwidthSampleDiagnostic::Status::kAckTimeNotIncreasing;
+    }
     return BandwidthSample();
   }
-  QuicBandwidth ack_rate = QuicBandwidth::FromBytesAndTimeDelta(
-      total_bytes_acked_ - a0.total_bytes_acked, ack_time - a0.ack_time);
+  const QuicTime::Delta ack_interval = ack_time - a0.ack_time;
+  const QuicByteCount ack_bytes_delta =
+      total_bytes_acked_ - a0.total_bytes_acked;
+  const QuicBandwidth ack_rate =
+      QuicBandwidth::FromBytesAndTimeDelta(ack_bytes_delta, ack_interval);
+  if (diagnostic != nullptr) {
+    diagnostic->ack_interval = ack_interval;
+    diagnostic->ack_bytes_delta = ack_bytes_delta;
+    diagnostic->ack_rate = ack_rate;
+  }
 
   BandwidthSample sample;
   sample.bandwidth = std::min(send_rate, ack_rate);
@@ -499,9 +680,20 @@ BandwidthSample BandwidthSampler::OnPacketAcknowledgedInner(
   const std::optional<QuicReceiveTime> recv_time0 = a0.receive_time;
   if (recv_time0.has_value() && recv_time1.has_value() &&
       *recv_time0 < *recv_time1) {
-    const QuicBandwidth recv_rate = QuicBandwidth::FromBytesAndTimeDelta(
-        total_bytes_acked_ - a0.total_bytes_acked, *recv_time1 - *recv_time0);
+    const QuicTime::Delta receive_interval = *recv_time1 - *recv_time0;
+    const QuicBandwidth recv_rate =
+        QuicBandwidth::FromBytesAndTimeDelta(ack_bytes_delta, receive_interval);
+    if (diagnostic != nullptr) {
+      diagnostic->receiver_rate_available = true;
+      diagnostic->receiver_rate_applied = recv_rate < sample.bandwidth;
+      diagnostic->receiver_rate = recv_rate;
+      diagnostic->receiver_interval = receive_interval;
+      diagnostic->receiver_bytes_delta = ack_bytes_delta;
+    }
     sample.bandwidth = std::min(sample.bandwidth, recv_rate);
+  }
+  if (diagnostic != nullptr) {
+    diagnostic->bandwidth = sample.bandwidth;
   }
 
   if (GetQuicReloadableFlag(quic_bandwidth_sampler_guard_rtt_subtraction)) {
@@ -512,6 +704,10 @@ BandwidthSample BandwidthSampler::OnPacketAcknowledgedInner(
     // could be greater than its ACK time.  See b/461578611 for context.
     if (ack_time < sent_packet.sent_time()) {
       QUIC_BUG(quic_bandwidth_sampler_ack_time_before_sent_time);
+      if (diagnostic != nullptr) {
+        diagnostic->status =
+            BandwidthSampleDiagnostic::Status::kAckBeforeSentTime;
+      }
       return BandwidthSample();
     }
   }
@@ -521,6 +717,10 @@ BandwidthSample BandwidthSampler::OnPacketAcknowledgedInner(
   sample.rtt = ack_time - sent_packet.sent_time();
   sample.send_rate = send_rate;
   SentPacketToSendTimeState(sent_packet, &sample.state_at_send);
+  if (diagnostic != nullptr) {
+    diagnostic->rtt = sample.rtt;
+    diagnostic->status = BandwidthSampleDiagnostic::Status::kValid;
+  }
 
   if (sample.bandwidth.IsZero()) {
     QUIC_LOG_EVERY_N_SEC(ERROR, 60)

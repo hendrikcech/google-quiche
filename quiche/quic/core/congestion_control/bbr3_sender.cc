@@ -279,7 +279,7 @@ void Bbr3Sender::OnCongestionEvent(bool /*rtt_updated*/,
   congestion_event.is_probing_for_bandwidth = is_probing_for_bandwidth;
 
   model_.OnCongestionEventStart(event_time, acked_packets, lost_packets,
-                                &congestion_event);
+                                &congestion_event, event_diagnostics_);
 
   if (InSlowStart()) {
     if (!lost_packets.empty()) {
@@ -431,6 +431,10 @@ void Bbr3Sender::UpdateCongestionWindow(QuicByteCount bytes_acked) {
       model_.BDP(model_.BandwidthEstimate(), model_.cwnd_gain()) +
       model_.MaxAckHeight();
   max_inflight = ApplyQuantizationBudget(max_inflight);
+  if (event_diagnostics_ != nullptr) {
+    event_diagnostics_->target_cwnd = max_inflight;
+    event_diagnostics_->cwnd_ack_aggregation = model_.MaxAckHeight();
+  }
 
   const QuicByteCount prior_cwnd = cwnd_;
   // Never increase CWND by more than bytes_acked.
@@ -598,6 +602,9 @@ Bbr2DebugState Bbr3Sender::ExportDebugState() const {
   s.pacing_rate = pacing_rate_;
   s.last_sample_is_app_limited = last_sample_is_app_limited_;
   s.end_of_app_limited_phase = model_.end_of_app_limited_phase();
+  s.pacing_gain = model_.pacing_gain();
+  s.cwnd_gain = model_.cwnd_gain();
+  s.bdp = model_.BDP(s.bandwidth_est);
 
   s.startup.full_bandwidth_reached = model_.full_bandwidth_reached();
   s.startup.full_bandwidth_baseline = model_.full_bandwidth_baseline();
