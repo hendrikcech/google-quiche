@@ -492,6 +492,9 @@ class QUICHE_EXPORT QuicSentPacketManager {
   // pacing sender at |send_algorithm_|. Can be called any number of times.
   void SetSendAlgorithm(CongestionControlType congestion_control_type);
 
+  // Sets the send algorithm and pins it against negotiated controller options.
+  void SetSendAlgorithmOverride(CongestionControlType congestion_control_type);
+
   // Sets the send algorithm to |send_algorithm| and points the pacing sender at
   // |send_algorithm_|. Takes ownership of |send_algorithm|. Can be called any
   // number of times.
@@ -679,6 +682,7 @@ class QUICHE_EXPORT QuicSentPacketManager {
   QuicPacketCount initial_congestion_window_;
   RttStats rtt_stats_;
   std::unique_ptr<SendAlgorithmInterface> send_algorithm_;
+  bool send_algorithm_overridden_ = false;
   // Not owned. Always points to |uber_loss_algorithm_| outside of tests.
   LossDetectionInterface* loss_algorithm_;
   UberLossAlgorithm uber_loss_algorithm_;

@@ -152,25 +152,29 @@ void QuicSentPacketManager::SetFromConfig(const QuicConfig& config) {
   }
 
   // Configure congestion control.
-  if (config.HasClientRequestedIndependentOption(kTBBR, perspective)) {
-    SetSendAlgorithm(kBBR);
-  }
-  if (config.HasClientRequestedIndependentOption(kB2ON, perspective)) {
-    SetSendAlgorithm(kBBRv2);
-  }
+  if (!send_algorithm_overridden_) {
+    if (config.HasClientRequestedIndependentOption(kTBBR, perspective)) {
+      SetSendAlgorithm(kBBR);
+    }
+    if (config.HasClientRequestedIndependentOption(kB2ON, perspective)) {
+      SetSendAlgorithm(kBBRv2);
+    }
 
-  if (config.HasClientRequestedIndependentOption(kRENO, perspective)) {
-    SetSendAlgorithm(kRenoBytes);
-  } else if (config.HasClientRequestedIndependentOption(kBYTE, perspective) ||
-             (GetQuicReloadableFlag(quic_default_to_bbr) &&
-              config.HasClientRequestedIndependentOption(kQBIC, perspective))) {
-    SetSendAlgorithm(kCubicBytes);
-  }
-  if (perspective == Perspective::IS_CLIENT) {
-    if (config.HasClientRequestedIndependentOption(kPRGC, perspective)) {
-      SetSendAlgorithm(kPragueCubic);
-    } else if (config.HasClientRequestedIndependentOption(kCQBC, perspective)) {
+    if (config.HasClientRequestedIndependentOption(kRENO, perspective)) {
+      SetSendAlgorithm(kRenoBytes);
+    } else if (config.HasClientRequestedIndependentOption(kBYTE, perspective) ||
+               (GetQuicReloadableFlag(quic_default_to_bbr) &&
+                config.HasClientRequestedIndependentOption(kQBIC,
+                                                           perspective))) {
       SetSendAlgorithm(kCubicBytes);
+    }
+    if (perspective == Perspective::IS_CLIENT) {
+      if (config.HasClientRequestedIndependentOption(kPRGC, perspective)) {
+        SetSendAlgorithm(kPragueCubic);
+      } else if (config.HasClientRequestedIndependentOption(kCQBC,
+                                                            perspective)) {
+        SetSendAlgorithm(kCubicBytes);
+      }
     }
   }
 
@@ -271,21 +275,23 @@ void QuicSentPacketManager::SetFromConfig(const QuicConfig& config) {
 
 void QuicSentPacketManager::ApplyConnectionOptions(
     const QuicTagVector& connection_options) {
-  std::optional<CongestionControlType> cc_type;
-  if (ContainsQuicTag(connection_options, kB2ON)) {
-    cc_type = kBBRv2;
-  } else if (ContainsQuicTag(connection_options, kTBBR)) {
-    cc_type = kBBR;
-  } else if (ContainsQuicTag(connection_options, kRENO)) {
-    cc_type = kRenoBytes;
-  } else if (ContainsQuicTag(connection_options, kQBIC)) {
-    cc_type = kCubicBytes;
-  }
   // This function is only used in server experiments, so do not apply the
   // client-only PRGC tag.
   QUICHE_DCHECK(unacked_packets_.perspective() == Perspective::IS_SERVER);
-  if (cc_type.has_value()) {
-    SetSendAlgorithm(*cc_type);
+  if (!send_algorithm_overridden_) {
+    std::optional<CongestionControlType> cc_type;
+    if (ContainsQuicTag(connection_options, kB2ON)) {
+      cc_type = kBBRv2;
+    } else if (ContainsQuicTag(connection_options, kTBBR)) {
+      cc_type = kBBR;
+    } else if (ContainsQuicTag(connection_options, kRENO)) {
+      cc_type = kRenoBytes;
+    } else if (ContainsQuicTag(connection_options, kQBIC)) {
+      cc_type = kCubicBytes;
+    }
+    if (cc_type.has_value()) {
+      SetSendAlgorithm(*cc_type);
+    }
   }
 
   send_algorithm_->ApplyConnectionOptions(connection_options);
@@ -1293,6 +1299,12 @@ void QuicSentPacketManager::SetSendAlgorithm(
   SetSendAlgorithm(SendAlgorithmInterface::Create(
       clock_, &rtt_stats_, &unacked_packets_, congestion_control_type, random_,
       stats_, initial_congestion_window_, send_algorithm_.get()));
+}
+
+void QuicSentPacketManager::SetSendAlgorithmOverride(
+    CongestionControlType congestion_control_type) {
+  send_algorithm_overridden_ = true;
+  SetSendAlgorithm(congestion_control_type);
 }
 
 void QuicSentPacketManager::SetSendAlgorithm(

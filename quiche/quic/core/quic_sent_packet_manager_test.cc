@@ -1320,6 +1320,21 @@ TEST_F(QuicSentPacketManagerTest, NegotiateCongestionControlFromOptions) {
                             ->GetCongestionControlType());
 }
 
+TEST_F(QuicSentPacketManagerTest, ExplicitCongestionControlSurvivesOptions) {
+  manager_.SetSendAlgorithmOverride(kBBRv3);
+
+  QuicConfig config;
+  QuicConfigPeer::SetReceivedConnectionOptions(&config, {kTBBR});
+  EXPECT_CALL(*network_change_visitor_, OnCongestionChange());
+  manager_.SetFromConfig(config);
+  EXPECT_EQ(kBBRv3, QuicSentPacketManagerPeer::GetSendAlgorithm(manager_)
+                        ->GetCongestionControlType());
+
+  manager_.ApplyConnectionOptions({kB2ON});
+  EXPECT_EQ(kBBRv3, QuicSentPacketManagerPeer::GetSendAlgorithm(manager_)
+                        ->GetCongestionControlType());
+}
+
 TEST_F(QuicSentPacketManagerTest, NegotiateClientCongestionControlFromOptions) {
   QuicConfig config;
   QuicTagVector options;
