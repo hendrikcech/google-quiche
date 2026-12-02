@@ -6,7 +6,7 @@ the C++ code unoptimized.
 
 ```sh
 nix develop path:.
-bazel build --lockfile_mode=off -c opt //quiche:quic_client //quiche:quic_server
+bazel build --lockfile_mode=error -c opt //quiche:quic_client //quiche:quic_server
 ```
 
 For a local experiment, create a short-lived certificate for `localhost`:
@@ -70,7 +70,7 @@ and the Python `protobuf` package available, generate the Python binding
 from the Bazel dependency that was fetched for the build:
 
 ```sh
-external="$(bazel info --lockfile_mode=off output_base)/external"
+external="$(bazel info output_base)/external"
 trace_repo="$(find "$external" -maxdepth 1 -name '*com_google_quic_trace' -print -quit)"
 mkdir -p trace-bindings
 protoc -I "$trace_repo" --python_out=trace-bindings \
@@ -202,18 +202,18 @@ for every packet considered by the BBR sampler. Budget process memory as
 well as disk space. Protobuf serialization has an approximately 2 GiB
 per-message limit. Use a smaller transfer or a lower trace level if needed.
 
-For scale, three repeats of a 32 MiB BBRv3 loopback transfer in a Bazel
-fastbuild produced these medians. Only the server trace level changed;
+Three repeats of a 32 MiB BBRv3 loopback transfer built with `-c opt`
+produced these medians. Only the server trace level changed;
 the client used `basic` for every run. CPU includes trace serialization on
 server close. Goodput is the response size divided by the client's elapsed
 wall time, including connection setup.
 
-| Server trace level | Goodput (Mbit/s) | Server CPU (s) | Peak server RSS (MiB) | Trace (MiB) |
+| Server trace level | Goodput (Gbit/s) | Server CPU (s) | Peak server RSS (MiB) | Trace (MiB) |
 |---|---:|---:|---:|---:|
-| Off | 51.4 | 5.14 | 18.5 | — |
-| `basic` | 48.1 | 5.54 | 28.4 | 1.15 |
-| `bbr` | 47.3 | 5.63 | 36.8 | 8.07 |
-| `samples` | 43.8 | 6.09 | 67.5 | 29.43 |
+| Off | 1.77 | 0.132 | 10.0 | — |
+| `basic` | 1.75 | 0.141 | 19.4 | 1.07 |
+| `bbr` | 1.60 | 0.157 | 24.9 | 5.59 |
+| `samples` | 1.36 | 0.193 | 57.3 | 27.91 |
 
 These are local measurements; host load, packet rate and ACK frequency
 affect the costs. The 32 MiB loopback runs using BBRv1, BBRv2 and BBRv3
